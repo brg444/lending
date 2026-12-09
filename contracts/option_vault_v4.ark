@@ -1,0 +1,162 @@
+pragma arkade ^0.1.0;
+
+import "./dia_csfs.ark";
+import "./payoffs_v4.ark";
+
+// Shell A: Bilateral OptionVault V4 (deep-ITM / collateral-funded & capped-call rail).
+// Extends V3 with:
+//   - PayoffsV4 adding kind 7 (BTC-settled capped call on full 1x collateral: collateral * (min(st, limit) - strike) / st)
+//   - Tier 1 backup fixing `settleDiaBackup` after expiry + 6h requiring BOTH a pinned DIA EIP-712 print in
+//     [expiry, expiry + 60] AND an independent non-party relayer key (`oracleB` or `oracleC`), with no quorum tier
+//   - Enforced minimum 7-day void delay (`MIN_VOID_AFTER = 604800`, recommended 7-14d) closing the 24h void hole
+//     at deep-ITM premium sizes while preserving V3 reboard, packet(33) close, L1 refundBackup, and L1 unilateral exit.
+contract OptionVaultV4(
+  int kind,
+  pubkey writerPk,
+  pubkey holderPk,
+  ScriptPubKey writerScript,
+  ScriptPubKey holderScript,
+  int strike,
+  int limit,
+  int collateral,
+  int premium,
+  int expiry,
+  pubkey oraclePk,
+  pubkey oracleB,
+  pubkey oracleC,
+  pubkey backupPk,
+  int voidAfter,
+  int fallbackDelay,
+  int finalExitDelay
+) {
+  const int DUST = 330;
+  const int CLOSE_DEADLINE_PACKET = 33;
+  const int FALLBACK_DIA_DELAY = 21600; // 6 hours after expiry
+  const int MIN_VOID_AFTER = 604800; // 7 days minimum void delay
+
+  private function enforceSettlement(int st) {
+    int ph = PayoffsV4.holderPayoff(kind, st, strike, limit, collateral);
+
+    int locked = tx.input.current.value;
+    require(locked >= collateral, "underfunded");
+    int phPay = ph;
+    if (phPay > locked) {
+      phPay = locked;
+    }
+    int writerAmt = locked - phPay;
+
+    let out0 = tx.outputs[0].script;
+    if (phPay > DUST && writerAmt > DUST) {
+      require(tx.outputs[0].value >= phPay, "holder short");
+      require(out0 == holderScript, "holder script");
+      require(tx.outputs[1].value >= writerAmt, "writer short");
+      require(tx.outputs[1].script == writerScript, "writer script");
+    }
+    if (phPay <= DUST) {
+      require(tx.outputs[0].value >= locked, "writer short");
+      require(out0 == writerScript, "writer script");
+    }
+    if (writerAmt <= DUST && phPay > DUST) {
+      require(tx.outputs[0].value >= locked, "holder short");
+      require(out0 == holderScript, "holder script");
+    }
+  }
+
+  @allow(unsigned-spend-path, "authorized by pinned DIA EIP-712 signature and oraclePk canonical fixing signature")
+  function settle(int price, int time, int nonce, int intentExpiry, int diaKey, signature sig, signature oracleSig) {
+    require(this.activeInputIndex == 0, "vault is input 0");
+    require(tx.numInputs == 1, "vault only");
+    require(oraclePk != writerPk && oraclePk != holderPk, "oracle party");
+
+    int st = DiaCsfs.verifyFixing(expiry, oraclePk, price, time, nonce, intentExpiry, diaKey, sig, oracleSig);
+    enforceSettlement(st);
+  }
+
+  // Tier 1 backup fixing (expiry + 6h): replaces ONLY an offline primary `oraclePk`.
+  // Still verifies a pinned DIA Lasernet EIP-712 BTC/USD print in [expiry, expiry + 60], paired with
+  // a canonical fixing signature from independent relayer `oracleB` (backupIdx = 0) or `oracleC` (backupIdx = 1).
+  // Neither backup key can fabricate a price; no quorum tier exists.
+  @allow(unsigned-spend-path, "backup fixing after expiry + 6h authorized by pinned DIA EIP-712 signature and oracleB or oracleC")
+  function settleDiaBackup(
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature sig,
+    int backupIdx,
+    signature backupSig
+  ) {
+    require(this.activeInputIndex == 0, "vault is input 0");
+    require(tx.numInputs == 1, "vault only");
+    require(checkTime(expiry + FALLBACK_DIA_DELAY), "dia backup too early");
+    require(oracleB != oraclePk && oracleC != oraclePk && oracleB != oracleC, "distinct oracles");
+    require(oracleB != writerPk && oracleB != holderPk, "oracleB party");
+    require(oracleC != writerPk && oracleC != holderPk, "oracleC party");
+
+    pubkey signerPk = oracleB;
+    if (backupIdx == 1) {
+      signerPk = oracleC;
+    } else {
+      require(backupIdx == 0, "backup idx");
+    }
+    int st = DiaCsfs.verifyFixing(expiry, signerPk, price, time, nonce, intentExpiry, diaKey, sig, backupSig);
+    enforceSettlement(st);
+  }
+
+  // Permissionless void only after expiry + voidAfter (enforced >= 7 days):
+  // holder recovers upfront premium; writer recovers locked - premium.
+  @allow(unsigned-spend-path, "permissionless void after expiry + voidAfter (>= 7d) returns premium to holder and remainder to writer")
+  function refund() {
+    require(voidAfter >= MIN_VOID_AFTER, "voidAfter too short");
+    require(checkTime(expiry + voidAfter), "too early to void");
+    require(this.activeInputIndex == 0, "vault is input 0");
+    require(premium > DUST, "premium");
+    require(premium <= PayoffsV4.Q_MAX, "premium cap");
+    int locked = tx.input.current.value;
+    require(locked >= premium, "underfunded");
+    int writerBack = locked - premium;
+    require(tx.outputs[0].script == holderScript, "holder script");
+    if (writerBack > DUST) {
+      require(tx.outputs[0].value >= premium, "premium back");
+      require(tx.outputs[1].script == writerScript, "writer script");
+      require(tx.outputs[1].value >= writerBack, "writer share");
+    }
+    if (writerBack <= DUST) {
+      require(tx.outputs[0].value >= locked, "premium back");
+    }
+  }
+
+  @allow(unsigned-spend-path, "permissionless batch reboard/renewal preserving vault script and value")
+  function reboard() {
+    require(tx.version == 2, "intent only");
+    bytes intentType = tx.intent.field(bytes("type"));
+    require(intentType == bytes("register") || intentType == bytes("delete"), "intent type");
+    if (intentType == bytes("register")) {
+      require(tx.intent.field(bytes("onchain_output_indexes")) == bytes("[]"), "onchain output");
+    }
+    require(this.activeInputIndex >= 1, "intent input");
+    require(this.tunnel(this.activeInputIndex - 1), "same position");
+  }
+
+  function close(signature writerSig, signature holderSig) {
+    if (tx.packet.has(CLOSE_DEADLINE_PACKET)) {
+      bytes dl = tx.packet(CLOSE_DEADLINE_PACKET);
+      require(size(dl) == 8, "close deadline size");
+      int closeDeadline = bytes2int(dl);
+      require(closeDeadline > 0 && !checkTime(closeDeadline), "close expired");
+    }
+    require(checkSig(writerSig, writerPk), "writer");
+    require(checkSig(holderSig, holderPk), "holder");
+  }
+
+  function refundBackup(signature backupSig) tapscript {
+    require(older(fallbackDelay));
+    require(checkSig(backupSig, tweak(backupPk, refund)));
+  }
+
+  function unilateral(signature writerSig, signature holderSig) tapscript {
+    require(older(finalExitDelay));
+    require(checkMultisig([writerPk, holderPk], [writerSig, holderSig]));
+  }
+}

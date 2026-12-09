@@ -1,0 +1,11 @@
+# Railway: build Dockerfile and run the HTTP proxy + loopback oracle/desk/settler
+# (or standalone DIA backup relayer when ORACLE_ONLY=1).
+# Attach persistent storage at /data and expose port 4180.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/healthz"
+healthcheckTimeout = 300
+restartPolicyType = "ALWAYS"

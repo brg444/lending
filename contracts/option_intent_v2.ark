@@ -1,0 +1,138 @@
+pragma arkade ^0.1.0;
+
+// Bilateral RFQ fill intent V2 supporting standard funding and collateral-funded chained swaps:
+//   fundingMode 0, side 0 (Earn / Covered Call writer):
+//     user locks collateral, solver pays upfront premium to userScript (OptionIntentV1 compatible)
+//   fundingMode 0, side 1 (Protect / Buy Call, optional chained swap — Arrangement A):
+//     payoutAmount == 0: user locks premium, solver locks collateral (OptionIntentV1 compatible)
+//     payoutAmount > 0:  user locks premium + payoutAmount; out[0]=premium->solverScript,
+//                        out[1]=collateral->optionScript, out[2]==payoutAmount->payoutScript (exact),
+//                        out[3]=change->userScript (when > DUST)
+//   fundingMode 1, side 1 (Collateral-Funded Advance — Arrangement B):
+//     user locks collateral; desk advances exact payoutAmount (< collateral) to payoutScript;
+//     out[0]==payoutAmount->payoutScript (exact), out[1]>=collateral->optionScript,
+//     out[2]>=change->userScript (when locked - collateral > DUST).
+//
+// In all modes:
+//   - payoutScript must differ from optionScript and solverScript when payoutAmount > 0
+//     (payoutScript == userScript is permitted for no-swap BTC-advance flows).
+//   - cancel / cancelAuto / cancelCltv / unilateral always refund to userScript, never payoutScript.
+contract OptionIntentV2(
+  pubkey userPk,
+  ScriptPubKey userScript,
+  ScriptPubKey solverScript,
+  ScriptPubKey optionScript,
+  ScriptPubKey payoutScript,
+  int side,
+  int fundingMode,
+  int collateral,
+  int premium,
+  int payoutAmount,
+  int deadline,
+  int exit
+) {
+  const int DUST = 330;
+  const int MODE_STANDARD = 0;
+  const int MODE_COLLATERAL = 1;
+
+  @allow(unsigned-spend-path, "permissionless fill constrained to committed outputs before deadline")
+  function finalize() {
+    require(this.activeInputIndex == 0, "intent is input 0");
+    require(side == 0 || side == 1, "side");
+    require(fundingMode == MODE_STANDARD || fundingMode == MODE_COLLATERAL, "funding mode");
+    require(collateral > DUST, "collateral");
+    require(premium > DUST, "premium");
+    require(payoutAmount == 0 || payoutAmount > DUST, "payout amount");
+    require(!checkTime(deadline), "expired");
+
+    int locked = tx.input.current.value;
+    let out0 = tx.outputs[0].script;
+    let out1 = tx.outputs[1].script;
+    int out2UserChange = 0;
+    int out2IsPayout = 0;
+
+    if (side == 0) {
+      require(fundingMode == MODE_STANDARD, "side 0 mode");
+      require(payoutAmount == 0, "side 0 payout");
+      require(locked >= collateral, "short collateral");
+      int change = locked - collateral;
+      require(tx.outputs[0].value >= premium + change, "premium");
+      require(out0 == userScript, "user");
+      require(tx.outputs[1].value >= collateral, "option size");
+      require(out1 == optionScript, "option");
+    }
+
+    if (side == 1 && fundingMode == MODE_STANDARD) {
+      require(tx.outputs[0].value >= premium, "premium");
+      require(out0 == solverScript, "solver");
+      require(tx.outputs[1].value >= collateral, "option size");
+      require(out1 == optionScript, "option");
+      if (payoutAmount == 0) {
+        require(locked >= premium, "short premium");
+        out2UserChange = locked - premium;
+      } else {
+        require(locked >= premium + payoutAmount, "short deposit");
+        out2IsPayout = 1;
+        int change = locked - premium - payoutAmount;
+        if (change > DUST) {
+          require(tx.outputs[3].value >= change, "change");
+          require(tx.outputs[3].script == userScript, "change");
+        }
+      }
+    }
+
+    if (side == 1 && fundingMode == MODE_COLLATERAL) {
+      require(payoutAmount > DUST, "payout required");
+      require(payoutAmount < collateral, "payout cap");
+      require(locked >= collateral, "short collateral");
+      require(out0 == payoutScript, "payout script");
+      require(out0 != optionScript, "payout aliases vault");
+      require(out0 != solverScript, "payout aliases solver");
+      require(tx.outputs[0].value == payoutAmount, "payout exact");
+      require(tx.outputs[1].value >= collateral, "option size");
+      require(out1 == optionScript, "option");
+      out2UserChange = locked - collateral;
+    }
+
+    if (out2IsPayout == 1 || out2UserChange > DUST) {
+      let out2 = tx.outputs[2].script;
+      if (out2IsPayout == 1) {
+        require(out2 == payoutScript, "payout script");
+        require(out2 != optionScript, "payout aliases vault");
+        require(out2 != solverScript, "payout aliases solver");
+        require(tx.outputs[2].value == payoutAmount, "payout exact");
+      } else {
+        require(tx.outputs[2].value >= out2UserChange, "change");
+        require(out2 == userScript, "change");
+      }
+    }
+  }
+
+  private function refundToUser() {
+    require(tx.numInputs == 1, "one input");
+    require(checkTime(deadline), "open");
+    require(tx.outputs[0].value >= tx.input.current.value, "refund");
+    require(tx.outputs[0].script == userScript, "user");
+  }
+
+  @allow(unsigned-spend-path, "permissionless wall-clock refund after deadline pays userScript")
+  function cancel() {
+    refundToUser();
+  }
+
+  // Duplicate Arkade body paired with a CLTV tapleaf so executord can auto-refund without tripping failure limits.
+  @allow(unsigned-spend-path, "permissionless CLTV refund for executord after deadline pays userScript")
+  function cancelAuto() {
+    refundToUser();
+  }
+
+  function cancelCltv(signature opSig) tapscript {
+    require(after(deadline));
+    require(checkSig(opSig, tweak(operator, cancelAuto)));
+  }
+
+  function unilateral(signature userSig) tapscript {
+    require(older(exit));
+    require(checkSig(userSig, userPk));
+  }
+}

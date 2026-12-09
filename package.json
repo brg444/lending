@@ -1,0 +1,33 @@
+{
+  "name": "lending",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./contracts": "./contracts/index.ts"
+  },
+  "packageManager": "pnpm@10.33.3",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "server": "node scripts/server.mjs",
+    "compile:contracts": "node scripts/compile-contracts.mjs",
+    "test": "node --experimental-strip-types --test protocol/kinds.test.ts protocol/payoff.test.ts protocol/pricing.test.ts protocol/arkade-sighash.test.ts protocol/fixing.test.ts protocol/intent-state.test.ts protocol/deribit.test.ts protocol/dia.test.ts protocol/sqlite-storage.test.ts oracle/service.test.ts desk/book.test.ts desk/close.test.ts desk/collateral-v4.test.ts desk/digest.test.ts desk/finalize.test.ts desk/guards.test.ts desk/maintain.test.ts desk/rate-limit.test.ts",
+    "test:vm": "cd contracts/go && go test -v ./...",
+    "oracle": "node --experimental-strip-types oracle/main.ts",
+    "desk": "node --experimental-strip-types --experimental-eventsource desk/main.ts",
+    "settle": "node --experimental-strip-types settle/main.ts"
+  },
+  "dependencies": {
+    "@arkade-os/sdk": "0.5.13",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.0.1",
+    "@scure/base": "2.4.0"
+  },
+  "devDependencies": {
+    "@arkade-os/compiler": "0.1.0",
+    "@types/node": "22.19.1",
+    "typescript": "5.9.2"
+  }
+}

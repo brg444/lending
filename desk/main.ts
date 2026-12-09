@@ -1,0 +1,1108 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import http from "node:http";
+import path from "node:path";
+
+import {
+  arkade,
+  DefaultVtxo,
+  RestArkProvider,
+  RestEmulatorProvider,
+  RestIndexerProvider,
+  SingleKey,
+  Wallet,
+} from "@arkade-os/sdk";
+import { schnorr } from "@noble/curves/secp256k1.js";
+
+import {
+  DEFAULT_COLLATERAL_MAX_ADVANCE_CENTS,
+  DEFAULT_MAX_BUILDER_FEE_BPS,
+  DESK_EXTRINSIC_SPREAD_BPS,
+  DESK_FINANCING_SPREAD_BPS,
+  DESK_SPREAD_BPS,
+  OPTION_COLLATERAL_MAX_TENOR_S,
+  OPTION_INTENT_V2_PROGRAM_ID,
+  OPTION_MAX_TENOR_S,
+  OPTION_MIN_TENOR_S,
+  OPTION_VAULT_V4_DEFAULT_VOID_AFTER,
+  OPTION_VAULT_V4_MIN_VOID_AFTER,
+  OPTION_VAULT_V4_PROGRAM_ID,
+  PAIR,
+  resolveV4BackupOraclePubkeys,
+  type OptionKind,
+  type OptionSide,
+} from "../protocol/constants.ts";
+import {
+  assertServerExit,
+  bindContracts,
+  directPayoutKey,
+  payoutVtxo,
+  type Terms,
+} from "../protocol/contracts.ts";
+import { fetchForwardCurve, fetchSurface, forwardCentsForExpiry, surfaceStatus } from "../protocol/deribit.ts";
+import { Executor, reboardVaultDelegation, reboardVaultTemplateFor, reboardVaultTemplateName } from "../protocol/executor.ts";
+import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
+import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
+import { parseWire, type OptionPosition, type QuoteLimits } from "../protocol/messages.ts";
+import { assertNetworkMatch, networkProfile } from "../protocol/network.ts";
+import { intentV2Program, optionVaultArtifactFor } from "../protocol/option-programs.ts";
+import { openSqliteStorage, revision, writeJsonFile } from "../protocol/sqlite-storage.ts";
+import { fetchOracleFixing, fetchOracleStatus, parseOracleKey, parseOracleLatest, serviceOrigin, type OracleLatest } from "../settle/oracle.ts";
+import { duePositions, settlementPositions, termsFor as watchTermsFor } from "../settle/positions.ts";
+import { Progress } from "../settle/progress.ts";
+import { reboardOptionVault, refundOptionQuote, settleOptionQuote, settleOptionWithFallback } from "../settle/vault.ts";
+import { createDeskApiHandler, type VaultCoinView } from "./api.ts";
+import { Book, hasOracle, outlay, pageQuotes, quoteCounts, type QuoteFilter, type QuoteRow } from "./book.ts";
+import { CloseCoordinator, fetchClosedVaultTxid, fetchLiveVaultPrev, type CloseDeskContext } from "./close.ts";
+import { countFill, countQuote, emptyHour, hourLine, msUntilNextHour } from "./digest.ts";
+import { fillQuote, type OptionFillVerdict } from "./fill.ts";
+import { finalizeDeskSpends, pendingOutpoints } from "./finalize.ts";
+import { adverseOptionSpotAndFair, coinOutlives, optionFillAllowed, optionSpot } from "./guards.ts";
+import { maintainDeskCoins } from "./maintain.ts";
+import { AsyncMutex, RfqLimiter } from "./rate-limit.ts";
+import { processRfqRequest, resolveVolPairForKind } from "./rfq-handler.ts";
+import { spotCents } from "./spot.ts";
+
+/**
+ * HTTP-only collateral-funded advance desk (`OptionIntentV2` + `OptionVaultV4`, side 1, funding_mode 1).
+ *
+ *   DESK_KEY                          required 32-byte hex private key
+ *   ORACLE_URL                        required DIA BTC/USD fixing oracle origin
+ *   ORACLE_PUBKEY                     optional 64-hex pinned primary oracle pubkey
+ *   ORACLE_B_PUBKEY / ORACLE_C_PUBKEY required on mainnet; auto-defaults to NUMS on non-mainnet
+ *   BACKUP_ORACLE_URLS                optional comma-separated backup DIA relayer URLs for V4 Tier-1 fixing
+ *   BACKUP_EMULATOR_PUBKEY            required distinct 64-hex x-only key on mainnet
+ *   DESK_FUNDING_RATE                 required annualized funding rate in (0, 1] (e.g. 0.05)
+ *   DESK_COLLATERAL_MAX_ADVANCE_CENTS per-position USD advance cap in cents (default 500000 = $5,000)
+ *   DESK_FINANCING_SPREAD_BPS         default 150 (1.50%/yr on strike)
+ *   DESK_EXTRINSIC_SPREAD_BPS         default 1000 (10% on extrinsic option legs)
+ */
+
+function required(name: string): string {
+  const value = process.env[name]?.trim();
+  if (!value) throw new Error(`${name} is required`);
+  return value;
+}
+
+function keyEnv(name: string): Uint8Array {
+  const raw = required(name);
+  if (!/^[0-9a-fA-F]{64}$/.test(raw)) throw new Error(`${name} must be 32 bytes`);
+  return hexToBytes(raw);
+}
+
+function bigintEnv(name: string, fallback: bigint): bigint {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^[0-9]+$/.test(raw)) throw new Error(`${name} must be a whole number`);
+  return BigInt(raw);
+}
+
+function optionalXOnlyHexEnv(name: string): string | undefined {
+  const raw = process.env[name]?.trim().toLowerCase();
+  if (!raw) return undefined;
+  if (!/^[0-9a-f]{64}$/.test(raw)) throw new Error(`${name} must be 64-hex x-only`);
+  return raw;
+}
+
+function allowedKindsEnv(): readonly OptionKind[] {
+  const raw = process.env.DESK_ALLOWED_KINDS?.trim();
+  if (!raw) return [0, 7];
+  const parsed: OptionKind[] = [];
+  for (const part of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
+    const num = Number(part);
+    if (num !== 0 && num !== 7) throw new Error(`lending desk only supports kinds 0 and 7, got ${part}`);
+    if (!parsed.includes(num)) parsed.push(num);
+  }
+  if (!parsed.length) throw new Error("DESK_ALLOWED_KINDS must contain 0 and/or 7");
+  return parsed;
+}
+
+const YEAR = 365.25 * 86_400;
+
+const requestedNetwork = process.env.NETWORK?.trim();
+const defaults = networkProfile(requestedNetwork);
+const secret = keyEnv("DESK_KEY");
+const dataDir = process.env.DATA_DIR?.trim() || "data";
+const host = process.env.HOST?.trim() || "127.0.0.1";
+const port = Number(process.env.PORT ?? "8788");
+const arkUrl = process.env.ARK_URL?.trim() || defaults.arkUrl;
+const emulatorUrl = process.env.EMULATOR_URL?.trim() || defaults.emulatorUrl;
+const oracleUrl = serviceOrigin(required("ORACLE_URL"));
+const deskAdmin = process.env.DESK_ADMIN?.trim() || "";
+const envOraclePubkey = optionalXOnlyHexEnv("ORACLE_PUBKEY") ?? null;
+const allowedKinds = allowedKindsEnv();
+const allowedSides: readonly OptionSide[] = [1];
+
+let draining = process.env.DESK_DRAIN === "1" || process.env.DESK_DRAIN === "true";
+const spreadBps = process.env.DESK_SPREAD_BPS?.trim() ? Number(process.env.DESK_SPREAD_BPS) : DESK_SPREAD_BPS;
+const closeSpreadBps = process.env.DESK_CLOSE_SPREAD_BPS?.trim() ? Number(process.env.DESK_CLOSE_SPREAD_BPS) : spreadBps;
+const financingSpreadBps = process.env.DESK_FINANCING_SPREAD_BPS?.trim()
+  ? Number(process.env.DESK_FINANCING_SPREAD_BPS)
+  : DESK_FINANCING_SPREAD_BPS;
+const extrinsicSpreadBps = process.env.DESK_EXTRINSIC_SPREAD_BPS?.trim()
+  ? Number(process.env.DESK_EXTRINSIC_SPREAD_BPS)
+  : DESK_EXTRINSIC_SPREAD_BPS;
+const fundingRate = process.env.DESK_FUNDING_RATE?.trim() ? Number(process.env.DESK_FUNDING_RATE) : undefined;
+if (fundingRate !== undefined && (!Number.isFinite(fundingRate) || fundingRate <= 0 || fundingRate > 1)) {
+  throw new Error("DESK_FUNDING_RATE must be a finite rate in (0, 1]");
+}
+const btcFundingRate = process.env.DESK_BTC_FUNDING_RATE?.trim() ? Number(process.env.DESK_BTC_FUNDING_RATE) : 0;
+const collateralMaxAdvanceCents = process.env.DESK_COLLATERAL_MAX_ADVANCE_CENTS?.trim()
+  ? Number(process.env.DESK_COLLATERAL_MAX_ADVANCE_CENTS)
+  : DEFAULT_COLLATERAL_MAX_ADVANCE_CENTS;
+if (!Number.isInteger(collateralMaxAdvanceCents) || collateralMaxAdvanceCents < 0) {
+  throw new Error("DESK_COLLATERAL_MAX_ADVANCE_CENTS must be a non-negative integer");
+}
+const maxBuilderFeeBps = process.env.DESK_MAX_BUILDER_FEE_BPS?.trim()
+  ? Number(process.env.DESK_MAX_BUILDER_FEE_BPS)
+  : DEFAULT_MAX_BUILDER_FEE_BPS;
+const v4VoidAfter = process.env.DESK_V4_VOID_AFTER_S?.trim()
+  ? Number(process.env.DESK_V4_VOID_AFTER_S)
+  : Number(OPTION_VAULT_V4_DEFAULT_VOID_AFTER);
+if (!Number.isInteger(v4VoidAfter) || BigInt(v4VoidAfter) < OPTION_VAULT_V4_MIN_VOID_AFTER) {
+  throw new Error(`DESK_V4_VOID_AFTER_S must be >= ${OPTION_VAULT_V4_MIN_VOID_AFTER}`);
+}
+const minTenorS = process.env.DESK_MIN_TENOR_S?.trim() ? Number(process.env.DESK_MIN_TENOR_S) : OPTION_MIN_TENOR_S;
+const maxTenorS = process.env.DESK_MAX_TENOR_S?.trim() ? Number(process.env.DESK_MAX_TENOR_S) : OPTION_MAX_TENOR_S;
+const collateralMaxTenorS = process.env.DESK_COLLATERAL_MAX_TENOR_S?.trim()
+  ? Number(process.env.DESK_COLLATERAL_MAX_TENOR_S)
+  : OPTION_COLLATERAL_MAX_TENOR_S;
+const renewalWindowS = process.env.DESK_RENEWAL_WINDOW_S?.trim() ? Number(process.env.DESK_RENEWAL_WINDOW_S) : 86_400;
+const volOverride: number | null = process.env.DESK_VOL?.trim() ? Number(process.env.DESK_VOL) : null;
+const backupOracleUrls = (process.env.BACKUP_ORACLE_URLS ?? "")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean)
+  .map((item) => serviceOrigin(item));
+
+const resolvedBackupOracles = resolveV4BackupOraclePubkeys(
+  defaults.id,
+  optionalXOnlyHexEnv("ORACLE_B_PUBKEY"),
+  optionalXOnlyHexEnv("ORACLE_C_PUBKEY"),
+);
+const oracleBPubkeyHex = resolvedBackupOracles.oracleB;
+const oracleCPubkeyHex = resolvedBackupOracles.oracleC;
+if (!oracleBPubkeyHex || !oracleCPubkeyHex) {
+  throw new Error("ORACLE_B_PUBKEY and ORACLE_C_PUBKEY are required on Bitcoin mainnet");
+}
+
+const deskVaultPrograms: readonly string[] = [OPTION_VAULT_V4_PROGRAM_ID];
+const deskIntentPrograms: readonly string[] = [OPTION_INTENT_V2_PROGRAM_ID];
+
+const identity = SingleKey.fromHex(bytesToHex(secret));
+const ark = new RestArkProvider(arkUrl);
+const indexer = new RestIndexerProvider(arkUrl);
+const arkInfo = await ark.getInfo();
+const netProfile = assertNetworkMatch(requestedNetwork, arkInfo.network);
+const network = netProfile.network;
+await assertServerExit(arkUrl, netProfile.exit);
+
+const serverMaxVtxo = arkInfo.vtxoMaxAmount;
+const collateralMax = serverMaxVtxo > 0n && serverMaxVtxo < netProfile.collateralMax ? serverMaxVtxo : netProfile.collateralMax;
+const qMax = serverMaxVtxo > 0n && serverMaxVtxo < netProfile.qMax ? serverMaxVtxo : netProfile.qMax;
+const quoteLimits: QuoteLimits = {
+  collateralMin: netProfile.collateralMin,
+  collateralMax,
+  minTenorS,
+  maxTenorS,
+  collateralMaxTenorS,
+  allowedKinds,
+  allowedSides,
+  maxBuilderFeeBps,
+};
+const caps = {
+  perStrike: bigintEnv("DESK_STRIKE_CAP", collateralMax),
+  total: bigintEnv("DESK_TOTAL_CAP", 10n * collateralMax),
+};
+
+const storage = await openSqliteStorage(path.join(dataDir, "wallet"));
+const wallet = await Wallet.create({
+  identity,
+  arkProvider: ark,
+  indexerProvider: indexer,
+  storage: {
+    walletRepository: storage.walletRepository,
+    contractRepository: storage.contractRepository,
+    intentRepository: storage.intentRepository,
+  },
+});
+const contractManager = await wallet.getContractManager();
+const client = await arkade.Arkade.connect({
+  arkade: ark,
+  indexer,
+  emulator: new RestEmulatorProvider(emulatorUrl),
+  identity,
+  contractManager,
+  network,
+});
+if (!client.emulatorKey) throw new Error("emulator key unavailable");
+
+const deskPk = xOnly(await identity.xOnlyPublicKey());
+const deskPkHex = bytesToHex(deskPk);
+const deskScript: DefaultVtxo.Script = payoutVtxo(deskPk, client.serverKey, netProfile.exit);
+const deskScriptHex = bytesToHex(deskScript.pkScript);
+const address = deskScript.address(network.hrp, client.serverKey).encode();
+if (bytesToHex(wallet.offchainTapscript.pkScript) !== deskScriptHex || address !== await wallet.getAddress()) {
+  throw new Error("desk payout script/address does not match SDK wallet");
+}
+const pubkey = bytesToHex(schnorr.getPublicKey(secret));
+
+function backupPubkeyFromEnv(defaultKey: Uint8Array, deskKey: Uint8Array, isMainnet: boolean): string {
+  const raw = (process.env.BACKUP_EMULATOR_PUBKEY || process.env.SOVEREIGN_BACKUP_PUBKEY || "").trim().toLowerCase();
+  const primaryHex = bytesToHex(xOnly(defaultKey));
+  if (isMainnet) {
+    if (!raw) throw new Error("BACKUP_EMULATOR_PUBKEY is required on Bitcoin mainnet");
+    if (raw === primaryHex) throw new Error("BACKUP_EMULATOR_PUBKEY must differ from primary emulator key on Bitcoin mainnet");
+  }
+  const hex = raw || primaryHex;
+  if (!/^[0-9a-f]{64}$/.test(hex)) throw new Error("BACKUP_EMULATOR_PUBKEY must be 64-hex x-only");
+  if (hex === bytesToHex(xOnly(deskKey))) throw new Error("BACKUP_EMULATOR_PUBKEY must not match DESK_KEY");
+  if (envOraclePubkey && hex === envOraclePubkey) throw new Error("BACKUP_EMULATOR_PUBKEY must not match ORACLE_PUBKEY");
+  return hex;
+}
+const backupPubkeyHex = backupPubkeyFromEnv(client.emulatorKey, deskPk, netProfile.isMainnet);
+
+const executorUrl = process.env.EXECUTOR_URL?.trim() ?? netProfile.executorUrl;
+let executorPromise: Promise<Executor | undefined> | null = null;
+function deskExecutor(): Promise<Executor | undefined> {
+  if (!executorUrl || executorUrl === "none") return Promise.resolve(undefined);
+  if (!executorPromise) {
+    executorPromise = Executor.connect(executorUrl, { serverKey: client.serverKey, emulatorKey: client.emulatorKey! })
+      .catch(() => undefined);
+  }
+  return executorPromise;
+}
+
+const book = await Book.open(dataDir);
+const ownVaults = await Progress.open(path.join(dataDir, "own-vaults"));
+const positionsPath = path.join(dataDir, "positions.json");
+const quoteByScript = new Map<string, string>();
+const scriptByQuote = new Map<string, string>();
+const deskCoins = new Map<string, { txid: string; vout: number; value: number; expiresAt?: Date }>();
+const shortLogged = new Set<string>();
+const queued = new Set<string>();
+let balance = 0n;
+let spot: { cents: bigint; sources: string[] } | null = null;
+let oraclePubkey: string | null = envOraclePubkey;
+let oracleKeyMismatch = false;
+let oracleSpot: OracleLatest | null = null;
+let oracleStatusAt = 0;
+let filling = false;
+let polling = false;
+let hour = emptyHour();
+
+async function refreshOracleStatus(force = false) {
+  if (!force && oraclePubkey && Date.now() - oracleStatusAt < 10_000) return;
+  try {
+    const body = await fetchOracleStatus(oracleUrl, AbortSignal.timeout(8_000));
+    oracleStatusAt = Date.now();
+    const keyInfo = parseOracleKey(body);
+    if (keyInfo) {
+      if (envOraclePubkey && keyInfo.oraclePkHex !== envOraclePubkey) {
+        oracleKeyMismatch = true;
+      } else {
+        oracleKeyMismatch = false;
+        oraclePubkey = keyInfo.oraclePkHex;
+      }
+    }
+    const latest = parseOracleLatest(body);
+    if (latest) oracleSpot = latest;
+  } catch {
+    // Keep last oracle status.
+  }
+}
+
+function termsFor(row: QuoteRow): Terms {
+  return {
+    side: row.side,
+    kind: row.kind,
+    strike: BigInt(row.strike),
+    limit: BigInt(row.limit),
+    collateral: BigInt(row.collateral),
+    premium: BigInt(row.premium),
+    ...(row.fundingMode !== undefined ? { fundingMode: row.fundingMode } : {}),
+    ...(row.payoutPkScript ? { payoutPkScript: hexToBytes(row.payoutPkScript) } : {}),
+    ...(row.payoutAmount ? { payoutAmount: BigInt(row.payoutAmount) } : {}),
+    expiry: BigInt(row.expiry),
+    deadline: BigInt(row.deadline),
+    exit: BigInt(row.exit),
+    writerPk: hexToBytes(row.writerPubkey),
+    payoutKey: directPayoutKey(row.writerPubkey, row.writerPkScript),
+    holderPk: hexToBytes(row.holderPubkey),
+    holderPayoutKey: directPayoutKey(row.holderPubkey, row.holderPkScript),
+    oraclePk: hexToBytes(row.oraclePubkey),
+    ...(row.oracleBPubkey ? { oracleBPk: hexToBytes(row.oracleBPubkey) } : {}),
+    ...(row.oracleCPubkey ? { oracleCPk: hexToBytes(row.oracleCPubkey) } : {}),
+    backupPk: hexToBytes(row.backupPubkey),
+    voidAfter: BigInt(row.voidAfter),
+    fallbackDelay: BigInt(row.fallbackDelay),
+    finalExitDelay: BigInt(row.finalExitDelay),
+    programId: OPTION_VAULT_V4_PROGRAM_ID,
+    intentProgramId: OPTION_INTENT_V2_PROGRAM_ID,
+    serverKey: client.serverKey,
+    emulatorKey: client.emulatorKey!,
+    hrp: netProfile.hrp,
+  };
+}
+
+function positionOf(row: QuoteRow): OptionPosition {
+  return {
+    v: 1,
+    type: "option_position",
+    pair: PAIR,
+    rfq_id: row.rfqId,
+    side: row.side,
+    kind: row.kind,
+    collateral: row.collateral,
+    premium: row.premium,
+    strike: row.strike,
+    limit: row.limit,
+    expiry: row.expiry,
+    exit: row.exit,
+    void_after: row.voidAfter,
+    fallback_delay: row.fallbackDelay,
+    final_exit_delay: row.finalExitDelay,
+    program_id: OPTION_VAULT_V4_PROGRAM_ID,
+    writer_pubkey: row.writerPubkey,
+    writer_pk_script: row.writerPkScript,
+    holder_pubkey: row.holderPubkey,
+    holder_pk_script: row.holderPkScript,
+    oracle_pubkey: row.oraclePubkey,
+    ...(row.oracleBPubkey ? { oracle_b_pubkey: row.oracleBPubkey } : {}),
+    ...(row.oracleCPubkey ? { oracle_c_pubkey: row.oracleCPubkey } : {}),
+    backup_pubkey: row.backupPubkey,
+    vault_address: row.vaultAddress,
+    fill_txid: row.fillTxid ?? "",
+  };
+}
+
+async function syncPositionsFile() {
+  const filled = book.list().filter((r) => r.status === "filled" && r.fillTxid).map(positionOf);
+  await writeJsonFile(positionsPath, { positions: filled }).catch((err) => {
+    console.error("positions sync", err instanceof Error ? err.message : err);
+  });
+}
+
+async function delegateFilledVault(row: QuoteRow) {
+  const exec = await deskExecutor();
+  if (!exec) return;
+  const bound = bindContracts(termsFor(row));
+  const id = await exec.ensureTemplate(
+    reboardVaultTemplateName(OPTION_VAULT_V4_PROGRAM_ID),
+    optionVaultArtifactFor(OPTION_VAULT_V4_PROGRAM_ID),
+    reboardVaultTemplateFor(OPTION_VAULT_V4_PROGRAM_ID, BigInt(renewalWindowS)),
+  );
+  if (id) await exec.delegate(reboardVaultDelegation(id, bound));
+}
+
+function recount() {
+  let sum = 0n;
+  for (const coin of deskCoins.values()) sum += BigInt(coin.value);
+  balance = sum;
+}
+
+function eligibleFloatBalance(minExpiryS: number): bigint {
+  let sum = 0n;
+  for (const coin of deskCoins.values()) {
+    if (coinOutlives(coin, minExpiryS, false)) sum += BigInt(coin.value);
+  }
+  return sum;
+}
+
+async function refreshFloat() {
+  const pending = await pendingOutpoints(indexer, deskScript);
+  if (pending.size) {
+    await finalizeDeskSpends({ ark, indexer, identity, deskScript }).catch(() => undefined);
+  }
+  const fresh = await indexer.getVtxos({ scripts: [deskScriptHex], spendableOnly: true });
+  deskCoins.clear();
+  for (const vtxo of fresh.vtxos ?? []) {
+    if (vtxo.isSpent || vtxo.spentBy || vtxo.isUnrolled) continue;
+    const expiresAt = vtxo.expiresAt instanceof Date
+      ? vtxo.expiresAt
+      : typeof vtxo.expiresAt === "number" && Number.isFinite(vtxo.expiresAt)
+        ? new Date(vtxo.expiresAt * 1000)
+        : undefined;
+    deskCoins.set(`${vtxo.txid}:${vtxo.vout}`, { txid: vtxo.txid, vout: vtxo.vout, value: Number(vtxo.value), expiresAt });
+  }
+  recount();
+}
+
+async function maintainWallet() {
+  await maintainDeskCoins({
+    async markPending() {
+      const state = (await storage.walletRepository.getWalletState()) ?? {};
+      await storage.walletRepository.saveWalletState({
+        ...state,
+        settings: { ...state.settings, hasPendingTx: true },
+      });
+    },
+    finalizePendingTxs: () => wallet.finalizePendingTxs(),
+    refreshCoins: () => contractManager.refreshVtxos({ after: 0 }),
+    async recoverVtxos() {
+      return (await wallet.getVtxoManager()).recoverVtxos();
+    },
+    async renewVtxos() {
+      return (await wallet.getVtxoManager()).renewVtxos();
+    },
+  }).catch((err) => console.error("maintain", err instanceof Error ? err.message : err));
+}
+
+async function track(row: QuoteRow) {
+  if (scriptByQuote.has(row.rfqId)) return;
+  const bound = bindContracts(termsFor(row));
+  const scriptHex = bytesToHex(bound.intentPkScript);
+  await contractManager.watchScript(scriptHex, { label: `intent:${row.rfqId}` });
+  quoteByScript.set(scriptHex, row.rfqId);
+  scriptByQuote.set(row.rfqId, scriptHex);
+}
+
+async function forgetScript(rfqId: string) {
+  const scriptHex = scriptByQuote.get(rfqId);
+  if (!scriptHex) return;
+  scriptByQuote.delete(rfqId);
+  quoteByScript.delete(scriptHex);
+  await contractManager.unwatchScript(scriptHex).catch(() => undefined);
+}
+
+const holdMutex = new AsyncMutex();
+const inFlightFills = new Set<string>();
+const httpRfqRpm = process.env.DESK_HTTP_RFQ_RPM?.trim() ? Number(process.env.DESK_HTTP_RFQ_RPM) : 120;
+const httpLimiter = new RfqLimiter({
+  maxPerClient: 15,
+  maxGlobal: Number.isInteger(httpRfqRpm) && httpRfqRpm > 0 ? httpRfqRpm : 120,
+});
+
+function rfqHandlerCtx() {
+  return {
+    now: () => Math.floor(Date.now() / 1000),
+    book,
+    holdMutex,
+    caps,
+    quoteLimits,
+    qMax,
+    spreadBps,
+    financingSpreadBps,
+    extrinsicSpreadBps,
+    ...(fundingRate != null ? { fundingRate } : {}),
+    btcFundingRate,
+    collateralMaxAdvanceCents,
+    maxBuilderFeeBps,
+    volOverride,
+    deskPkHex,
+    deskScriptHex,
+    serverKey: client.serverKey,
+    emulatorKey: client.emulatorKey!,
+    backupPubkeyHex,
+    oracleBPubkeyHex,
+    oracleCPubkeyHex,
+    exitDelay: Number(netProfile.exit),
+    voidAfter: Number(netProfile.voidAfter),
+    v4VoidAfter,
+    fallbackDelay: Number(netProfile.fallbackDelay),
+    finalExitDelay: Number(netProfile.finalExitDelay),
+    deskVaultPrograms,
+    deskIntentPrograms,
+    inFlightIds: inFlightFills,
+    isDraining: () => draining,
+    limiterFor: () => httpLimiter,
+    getOracle: () => ({ pubkey: oraclePubkey, keyMismatch: oracleKeyMismatch, spot: oracleSpot }),
+    refreshOracleStatus: () => refreshOracleStatus(),
+    fetchSpot: async () => {
+      const tick = await spotCents();
+      spot = tick;
+      return tick;
+    },
+    fetchSurface: () => fetchSurface(),
+    fetchForwardCurve: () => fetchForwardCurve(),
+    eligibleFloat: (minExpiryS: number) => eligibleFloatBalance(minExpiryS),
+    refreshFloat,
+    termsFor,
+    track,
+    onQuoted: (row: QuoteRow) => {
+      countQuote(hour);
+      if (process.env.DESK_LOG?.trim() === "debug") {
+        console.log("quote", row.rfqId, `kind=${row.kind}`, row.premium, row.collateral, row.intentAddress);
+      }
+    },
+  };
+}
+
+const closeCoordinator = new CloseCoordinator();
+
+function closeDeskCtx(): CloseDeskContext {
+  return {
+    now: () => Math.floor(Date.now() / 1000),
+    book,
+    deskSecret: secret,
+    deskPkHex,
+    serverKey: client.serverKey,
+    emulatorKey: client.emulatorKey!,
+    checkpoint: client.checkpoint,
+    emulator: client.emulator!,
+    closeSpreadBps,
+    closeFinancingSpreadBps: financingSpreadBps,
+    closeExtrinsicSpreadBps: extrinsicSpreadBps,
+    ...(fundingRate != null ? { fundingRate } : {}),
+    btcFundingRate,
+    volOverride,
+    isDraining: () => draining,
+    getOracle: () => ({ pubkey: oraclePubkey, keyMismatch: oracleKeyMismatch, spot: oracleSpot }),
+    refreshOracleStatus: (force) => refreshOracleStatus(force),
+    fetchSpot: async (fresh) => {
+      const tick = await spotCents(Date.now(), fresh ? { fresh: true } : undefined);
+      spot = tick;
+      return tick;
+    },
+    fetchSurface: () => fetchSurface(),
+    fetchForwardCurve: () => fetchForwardCurve(),
+    termsFor,
+    loadLiveVault: (row) => {
+      const bound = bindContracts(termsFor(row));
+      return fetchLiveVaultPrev({
+        indexer,
+        vaultPkScriptHex: bytesToHex(bound.vaultPkScript),
+        minValue: BigInt(row.collateral),
+        preferredTxid: row.fillTxid,
+      });
+    },
+    findCloseSpend: (row) => {
+      const bound = bindContracts(termsFor(row));
+      return fetchClosedVaultTxid({
+        indexer,
+        vaultPkScriptHex: bytesToHex(bound.vaultPkScript),
+      });
+    },
+    onClosed: async (row) => {
+      ownVaults.note(row.rfqId, row.closeTxid ?? "");
+      await ownVaults.save().catch(() => undefined);
+      await syncPositionsFile();
+      await refreshFloat();
+    },
+  };
+}
+
+async function checkOptionFill(row: QuoteRow, now: number): Promise<OptionFillVerdict> {
+  await refreshOracleStatus(true);
+  if (oracleKeyMismatch) return "decline";
+  let tick;
+  try {
+    tick = await spotCents(Date.now(), { fresh: true });
+    spot = tick;
+  } catch {
+    return "retry";
+  }
+  const priced = optionSpot({ oracle: oracleSpot, exchangeCents: tick.cents, now });
+  if (!priced.ok) return priced.reason === "price basis" ? "decline" : "retry";
+  let points: Awaited<ReturnType<typeof fetchSurface>> = [];
+  if (volOverride == null) {
+    try {
+      points = await fetchSurface();
+    } catch {
+      return "retry";
+    }
+  }
+  const vols = resolveVolPairForKind({
+    kind: row.kind,
+    side: row.side,
+    strikeCents: Number(row.strike),
+    limitCents: Number(row.limit),
+    spotCents: Number(priced.cents),
+    expiry: row.expiry,
+    now,
+    points,
+    volOverride,
+  });
+  if (!vols) return "retry";
+  if (row.fundingMode === 1 && !(fundingRate != null && Number.isFinite(fundingRate) && fundingRate > 0)) {
+    return "decline";
+  }
+  let forwardCents: number | undefined;
+  try {
+    const curve = await fetchForwardCurve();
+    forwardCents = forwardCentsForExpiry({ curve, spotCents: Number(priced.cents), expiry: row.expiry, now });
+  } catch {
+    // Optional forward curve; fundingRate floors carry.
+  }
+  const { spotCents: evalSpot } = adverseOptionSpotAndFair({
+    kind: row.kind,
+    side: row.side,
+    oracleCents: priced.cents,
+    exchangeCents: tick.cents,
+    strikeCents: Number(row.strike),
+    limitCents: Number(row.limit),
+    years: Math.max(row.expiry - now, 1) / YEAR,
+    vol: vols.vol,
+    limitVol: vols.limitVol,
+    fundingRate,
+    forwardCents,
+    btcFundingRate,
+  });
+  return optionFillAllowed({
+    kind: row.kind,
+    side: row.side,
+    fundingMode: row.fundingMode,
+    spotCents: Number(evalSpot),
+    strikeCents: Number(row.strike),
+    limitCents: Number(row.limit),
+    expiry: row.expiry,
+    now,
+    vol: vols.vol,
+    limitVol: vols.limitVol,
+    fundingRate,
+    forwardCents,
+    btcFundingRate,
+    collateral: BigInt(row.collateral),
+    premium: BigInt(row.premium),
+  }) ? "allow" : "decline";
+}
+
+function queueFill(rfqId: string) {
+  queued.add(rfqId);
+  void pump();
+}
+
+async function pump() {
+  if (filling) return;
+  filling = true;
+  try {
+    while (queued.size) {
+      const rfqId = queued.values().next().value;
+      if (!rfqId) break;
+      queued.delete(rfqId);
+      const row = book.get(rfqId);
+      if (!row) continue;
+      const unsettled = row.status === "open" || (row.status === "filled" && !row.fillTxid);
+      if (!unsettled) continue;
+      const now = Math.floor(Date.now() / 1000);
+      let reservedInFlight = false;
+      try {
+        const outcome = await fillQuote({
+          client,
+          termsFor,
+          deskScript,
+          row,
+          now,
+          float: [...deskCoins.values()],
+          ark,
+          checkFill: async (candidate, checkNow) => {
+            const allowedCap = await holdMutex.run(() => {
+              if (!book.fitsCaps([candidate], caps, checkNow, inFlightFills)) return false;
+              inFlightFills.add(candidate.rfqId);
+              reservedInFlight = true;
+              return true;
+            });
+            if (!allowedCap) return "decline";
+            return checkOptionFill(candidate, checkNow);
+          },
+        });
+        if (outcome.result === "filled") {
+          const fresh = row.status !== "filled";
+          for (const coin of outcome.spent ?? []) deskCoins.delete(`${coin.txid}:${coin.vout}`);
+          recount();
+          book.mark(row.rfqId, "filled", outcome.txid);
+          await forgetScript(row.rfqId);
+          await book.save().catch((err) => {
+            console.error("book save", row.rfqId, err instanceof Error ? err.message : err);
+            const stuck = book.get(row.rfqId);
+            if (stuck) delete stuck.fillTxid;
+          });
+          if (fresh) countFill(hour, BigInt(row.premium), BigInt(row.collateral));
+          console.log("filled", row.rfqId, outcome.txid ?? "");
+          await syncPositionsFile();
+          void delegateFilledVault(row);
+          await refreshFloat();
+        } else if (outcome.result === "expired" || outcome.result === "declined") {
+          book.mark(row.rfqId, "expired");
+          await forgetScript(row.rfqId);
+          await book.save();
+          if (outcome.result === "declined") console.log("declined", row.rfqId, outcome.reason ?? "");
+        } else if (outcome.result === "short") {
+          if (!shortLogged.has(row.rfqId)) {
+            shortLogged.add(row.rfqId);
+            console.error("float short", row.rfqId, "have", balance.toString(), "need", outlay(row).toString());
+          }
+        }
+      } catch (err) {
+        console.error("fill", row.rfqId, err instanceof Error ? err.message : err);
+      } finally {
+        if (reservedInFlight) inFlightFills.delete(row.rfqId);
+      }
+    }
+  } finally {
+    filling = false;
+    if (queued.size) void pump();
+  }
+}
+
+async function settleOwnVaults() {
+  const now = Math.floor(Date.now() / 1000);
+  const rows = settlementPositions(book.list().filter((r) => r.status === "filled" && r.fillTxid).map(positionOf));
+  const due = duePositions(rows, now, ownVaults.ids(), Number(FIX_EXPIRY_LAG));
+  for (const position of due) {
+    const primary = await fetchOracleFixing(oracleUrl, position.expiry, bytesToHex(position.oraclePk), AbortSignal.timeout(8_000))
+      .catch(() => ({ fixing: null }));
+    const out = await settleOptionWithFallback({
+      chain: indexer,
+      serverKey: client.serverKey,
+      emulatorKey: client.emulatorKey!,
+      emulator: client.emulator!,
+      checkpoint: client.checkpoint,
+      fillTxid: position.fillTxid,
+      terms: watchTermsFor(position, client.serverKey, client.emulatorKey!, netProfile.hrp),
+      now,
+      primaryFixing: primary.fixing,
+      backupOracleUrls,
+      fetchFixing: (origin, expiry, expectedPk) => fetchOracleFixing(origin, expiry, expectedPk, AbortSignal.timeout(8_000)),
+    }).catch(() => null);
+    if (out && (out.result === "settled" || out.result === "refunded")) {
+      ownVaults.note(position.id, out.txid);
+      await ownVaults.save().catch(() => undefined);
+    }
+  }
+}
+
+async function housekeeping() {
+  if (polling) return;
+  polling = true;
+  try {
+    await refreshOracleStatus(!oraclePubkey);
+    if (!filling) await refreshFloat();
+    try {
+      spot = await spotCents();
+    } catch (err) {
+      console.error("spot", err instanceof Error ? err.message : err);
+    }
+    let dropped = 0;
+    for (const row of book.list()) {
+      const unsettled = row.status === "open" || (row.status === "filled" && !row.fillTxid);
+      if (!unsettled) continue;
+      if (!hasOracle(row)) {
+        row.status = "expired";
+        await forgetScript(row.rfqId);
+        dropped += 1;
+        continue;
+      }
+      if (!scriptByQuote.has(row.rfqId)) {
+        await track(row).catch((err) => console.error("register", row.rfqId, err instanceof Error ? err.message : err));
+      }
+      queueFill(row.rfqId);
+    }
+    const finished = book.prune(Math.floor(Date.now() / 1000));
+    for (const row of finished) {
+      await forgetScript(row.rfqId);
+      shortLogged.delete(row.rfqId);
+    }
+    if (dropped || finished.length) await book.save();
+    await syncPositionsFile();
+    await settleOwnVaults();
+  } finally {
+    polling = false;
+  }
+}
+
+contractManager.onContractEvent((event) => {
+  if (event.type !== "vtxo_received" && event.type !== "vtxo_spent") return;
+  if (event.contractScript === deskScriptHex) {
+    for (const row of book.list()) {
+      if (row.status === "open" || (row.status === "filled" && !row.fillTxid)) queueFill(row.rfqId);
+    }
+    return;
+  }
+  const rfqId = quoteByScript.get(event.contractScript);
+  if (rfqId) queueFill(rfqId);
+});
+
+await maintainWallet();
+await refreshFloat();
+await contractManager.watchScript(deskScriptHex, { label: "desk" });
+
+async function getLiveVaultCoin(row: QuoteRow, nowS: number): Promise<VaultCoinView | null> {
+  const bound = bindContracts(termsFor(row));
+  const scriptHex = bytesToHex(bound.vaultPkScript);
+  const page = await indexer.getVtxos({ scripts: [scriptHex], spendableOnly: true });
+  const coins = (page.vtxos ?? []).filter((c) => !c.isSpent && !c.spentBy && !c.isUnrolled);
+  const coin = (row.fillTxid ? coins.find((c) => c.txid === row.fillTxid) : undefined) ?? coins[0];
+  if (!coin) return null;
+  const expiresAt = coin.expiresAt instanceof Date
+    ? Math.floor(coin.expiresAt.getTime() / 1000)
+    : typeof coin.expiresAt === "number" && Number.isFinite(coin.expiresAt)
+      ? Math.floor(coin.expiresAt)
+      : null;
+  return {
+    txid: coin.txid,
+    vout: coin.vout,
+    value: String(coin.value),
+    expiresAt,
+    inRenewalWindow: expiresAt !== null && expiresAt - nowS <= renewalWindowS,
+  };
+}
+
+const handleDeskApi = createDeskApiHandler({
+  renewalWindowS,
+  getInfo: () => {
+    const nowS = Math.floor(Date.now() / 1000);
+    const oracleAgeS = oracleSpot ? Math.max(0, nowS - oracleSpot.time) : null;
+    return {
+      network: netProfile.id,
+      hrp: netProfile.hrp,
+      deskPubkey: pubkey,
+      oraclePubkey,
+      backupPubkey: backupPubkeyHex,
+      serverKey: bytesToHex(client.serverKey),
+      emulatorKey: bytesToHex(client.emulatorKey!),
+      executorUrl: executorUrl && executorUrl !== "none" ? executorUrl : null,
+      arkUrl,
+      relays: [],
+      allowedKinds,
+      allowedSides,
+      limits: {
+        collateralMin: netProfile.collateralMin.toString(),
+        collateralMax: collateralMax.toString(),
+        qMax: qMax.toString(),
+        minTenorS,
+        maxTenorS,
+        maxAdvanceCents: collateralMaxAdvanceCents,
+      },
+      spreadBps,
+      closeSpreadBps,
+      maxBuilderFeeBps,
+      supportedPrograms: {
+        vault: deskVaultPrograms,
+        intent: deskIntentPrograms,
+      },
+      renewalWindowS,
+      draining,
+      oracleStale: oracleKeyMismatch || oracleAgeS === null || oracleAgeS > 90,
+      spotCents: spot ? spot.cents.toString() : oracleSpot ? oracleSpot.cents.toString() : null,
+    };
+  },
+  fetchOraclePrices: async (query) => {
+    try {
+      const upstream = await fetch(`${oracleUrl}/api/prices?${query}`, { signal: AbortSignal.timeout(8_000) });
+      const text = await upstream.text();
+      return { status: upstream.ok ? 200 : 502, body: upstream.ok ? JSON.parse(text || "{}") : { error: "oracle" } };
+    } catch {
+      return { status: 502, body: { error: "oracle" } };
+    }
+  },
+  fetchOracleFixing: async (expiry) => {
+    try {
+      const upstream = await fetch(`${oracleUrl}/api/fixing?expiry=${expiry}`, { signal: AbortSignal.timeout(8_000) });
+      const text = await upstream.text();
+      return { status: upstream.status, body: text ? JSON.parse(text) : {} };
+    } catch {
+      return { status: 502, body: { error: "oracle" } };
+    }
+  },
+  rfqCtx: rfqHandlerCtx,
+  getVaultCoin: getLiveVaultCoin,
+  reboardPosition: async (row) => {
+    const out = await reboardOptionVault({
+      client,
+      terms: termsFor(row),
+      fillTxid: row.fillTxid,
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (out.result === "missing") return { status: 404, body: { error: "vault coin not found" } };
+    return { status: 200, body: out };
+  },
+  settlePosition: async (row, nowS) => {
+    const fetched = await fetchOracleFixing(oracleUrl, row.expiry, row.oraclePubkey, AbortSignal.timeout(8_000));
+    if (!fetched.fixing) return { status: 409, body: { result: "unfixed", error: "fixing unavailable" } };
+    const out = await settleOptionQuote({
+      chain: indexer,
+      serverKey: client.serverKey,
+      emulatorKey: client.emulatorKey!,
+      emulator: client.emulator!,
+      checkpoint: client.checkpoint,
+      fillTxid: row.fillTxid,
+      terms: termsFor(row),
+      fixing: fetched.fixing,
+      now: nowS,
+    });
+    if (out.result === "settled") {
+      ownVaults.note(row.rfqId, out.txid);
+      await ownVaults.save().catch(() => undefined);
+      return {
+        status: 200,
+        body: {
+          result: "settled",
+          txid: out.txid,
+          ...(out.price !== undefined ? { price: out.price.toString() } : {}),
+          ...(out.holder !== undefined ? { holder: out.holder.toString() } : {}),
+          ...(out.writer !== undefined ? { writer: out.writer.toString() } : {}),
+        },
+      };
+    }
+    return { status: 409, body: out };
+  },
+  refundPosition: async (row, nowS) => {
+    const out = await refundOptionQuote({
+      chain: indexer,
+      serverKey: client.serverKey,
+      emulatorKey: client.emulatorKey!,
+      emulator: client.emulator!,
+      checkpoint: client.checkpoint,
+      fillTxid: row.fillTxid,
+      terms: termsFor(row),
+      now: nowS,
+    });
+    if (out.result === "refunded") {
+      return {
+        status: 200,
+        body: { result: "refunded", txid: out.txid, holder: out.holder.toString(), writer: out.writer.toString() },
+      };
+    }
+    return { status: 409, body: out };
+  },
+  onCloseRfq: async (raw, callerKey) => {
+    const parsed = parseWire(raw);
+    if (!parsed || parsed.type !== "close_request") return { status: 400, body: { error: "invalid close_request" } };
+    const outcome = await closeCoordinator.requestQuote(closeDeskCtx(), parsed, callerKey, "http");
+    return { status: outcome.ok ? 200 : outcome.httpStatus, body: outcome.ok ? outcome.quote : outcome.refusal };
+  },
+  onCloseExecute: async (closeId, raw) => {
+    const bodyObj = raw && typeof raw === "object" && !Array.isArray(raw)
+      ? { ...(raw as Record<string, unknown>), v: 1, type: "close_submit", close_id: closeId }
+      : null;
+    const parsed = parseWire(bodyObj);
+    if (!parsed || parsed.type !== "close_submit" || parsed.close_id !== closeId) {
+      return { status: 400, body: { error: "invalid close_submit" } };
+    }
+    const outcome = await closeCoordinator.executeClose(closeDeskCtx(), parsed);
+    return { status: outcome.ok ? 200 : outcome.httpStatus, body: outcome.ok ? outcome.settled : outcome.refusal };
+  },
+});
+
+function deskAuthorized(header: string | undefined): boolean {
+  if (!deskAdmin) return false;
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
+  const left = createHash("sha256").update(presented).digest();
+  const right = createHash("sha256").update(deskAdmin).digest();
+  return timingSafeEqual(left, right);
+}
+
+function readJsonBody(req: http.IncomingMessage, maxBytes = 16_384): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        req.destroy();
+        reject(new Error("body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) reject(new Error("json"));
+        else resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(new Error("json"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function statusBody() {
+  const now = Math.floor(Date.now() / 1000);
+  const page = pageQuotes(book.list(), { filter: "live", now, offset: 0, limit: 50 });
+  return JSON.stringify({
+    commit: revision(),
+    network: netProfile.id,
+    draining,
+    exit: Number(netProfile.exit),
+    collateralMin: netProfile.collateralMin.toString(),
+    collateralMax: collateralMax.toString(),
+    maxAdvanceCents: collateralMaxAdvanceCents,
+    allowedKinds,
+    allowedSides,
+    fundingRate: fundingRate ?? null,
+    financingSpreadBps,
+    extrinsicSpreadBps,
+    pubkey,
+    address,
+    balance: balance.toString(),
+    oraclePubkey,
+    spotCents: spot ? spot.cents.toString() : null,
+    oracleSpotCents: oracleSpot ? oracleSpot.cents.toString() : null,
+    oracleSpotAt: oracleSpot?.time ?? null,
+    pricing: volOverride != null ? { source: "override", vol: volOverride } : { source: "deribit", ...surfaceStatus() },
+    quoteCounts: quoteCounts(book.list(), now),
+    quotes: page.quotes.length,
+  });
+}
+
+const server = http.createServer((req, res) => {
+  void (async () => {
+    const url = new URL(req.url ?? "/", `http://${host}:${port}`);
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/status")) {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(statusBody());
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/admin/drain") {
+      if (!deskAuthorized(req.headers.authorization)) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      const body = await readJsonBody(req, 1024).catch(() => ({}) as Record<string, unknown>);
+      draining = body.draining !== false;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ draining }));
+      return;
+    }
+    const callerKey = String(req.headers["x-sovereign-client"] ?? req.socket?.remoteAddress ?? "http");
+    const apiRes = await handleDeskApi({
+      method: req.method ?? "GET",
+      pathname: url.pathname,
+      searchParams: url.searchParams,
+      callerKey,
+      isAdmin: deskAuthorized(req.headers.authorization),
+      readBody: (maxBytes) => readJsonBody(req, maxBytes),
+    });
+    if (apiRes) {
+      res.writeHead(apiRes.status, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        ...apiRes.headers,
+      });
+      res.end(JSON.stringify(apiRes.body));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  })().catch((err) => {
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: err instanceof Error ? err.message : "internal error" }));
+    }
+  });
+});
+
+await new Promise<void>((resolve) => server.listen(port, host, () => resolve()));
+await housekeeping();
+setInterval(() => {
+  void housekeeping();
+}, 10_000);
+setInterval(() => {
+  void maintainWallet();
+}, 15 * 60_000);
+
+function scheduleDigest() {
+  setTimeout(() => {
+    console.log(hourLine(hour), `balance=${balance}`);
+    hour = emptyHour();
+    scheduleDigest();
+  }, msUntilNextHour());
+}
+scheduleDigest();
+
+console.log(`lending desk http://${host}:${port}/ (${netProfile.id})`);
+console.log(`desk pubkey  ${pubkey}`);
+console.log(`desk address ${address} (${balance} sats)`);
