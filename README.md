@@ -30,14 +30,22 @@ pnpm server
 ```
 
 ### Bitcoin Mainnet
-Mainnet fails closed unless all independent keys are provided:
+See [MAINNET.md](./MAINNET.md) for the full 3-service Railway topology, key custody table, capped smoke-test checklist, and wallet `VITE_ADVANCE_*` rollout steps.
+
+Quick commands:
+```bash
+pnpm mainnet:preflight                # Read-only check of arkade.computer, emulator, executor, DIA, Deribit, Satora
+pnpm mainnet:keygen -- --out ~/keys   # Offline keygen for all 5 mainnet keys + copy-paste Railway/wallet env blocks
+```
+
+Mainnet fails closed unless all independent keys and backup relayers are provided:
 - `NETWORK=bitcoin`
 - `DESK_KEY` (64-hex private key)
 - `ORACLE_KEY` (64-hex private key, distinct from `DESK_KEY`) + `ORACLE_ADMIN` (≥16 chars)
 - `BACKUP_EMULATOR_PUBKEY` (64-hex x-only cold backup key)
 - `ORACLE_B_PUBKEY` and `ORACLE_C_PUBKEY` (two independent backup DIA relayers)
 - `BACKUP_ORACLE_URLS=https://oracle-b...,https://oracle-c...`
-- `DESK_FUNDING_RATE` (e.g. `0.05`) and `DESK_COLLATERAL_MAX_ADVANCE_CENTS` (e.g. `25000` for capped testing, `500000` for `$5,000`)
+- `DESK_FUNDING_RATE` (e.g. `0.02`) and `DESK_COLLATERAL_MAX_ADVANCE_CENTS` (e.g. `50000` for `$500` smoke test, `500000` for `$5,000` cap)
 
 ### Standalone Backup DIA Relayer (`oracle-b` / `oracle-c`)
 Deploy this exact same image with:

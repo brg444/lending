@@ -42,6 +42,7 @@ import { fetchForwardCurve, fetchSurface, forwardCentsForExpiry, surfaceStatus }
 import { Executor, reboardVaultDelegation, reboardVaultTemplateFor, reboardVaultTemplateName } from "../protocol/executor.ts";
 import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
+import { assertDeskStartupConfig } from "../protocol/mainnet-guards.ts";
 import { parseWire, type OptionPosition, type QuoteLimits } from "../protocol/messages.ts";
 import { assertNetworkMatch, networkProfile } from "../protocol/network.ts";
 import { intentV2Program, optionVaultArtifactFor } from "../protocol/option-programs.ts";
@@ -198,9 +199,10 @@ await assertServerExit(arkUrl, netProfile.exit);
 
 const serverMaxVtxo = arkInfo.vtxoMaxAmount;
 const collateralMax = serverMaxVtxo > 0n && serverMaxVtxo < netProfile.collateralMax ? serverMaxVtxo : netProfile.collateralMax;
+const collateralMin = bigintEnv("DESK_COLLATERAL_MIN", netProfile.collateralMin);
 const qMax = serverMaxVtxo > 0n && serverMaxVtxo < netProfile.qMax ? serverMaxVtxo : netProfile.qMax;
 const quoteLimits: QuoteLimits = {
-  collateralMin: netProfile.collateralMin,
+  collateralMin,
   collateralMax,
   minTenorS,
   maxTenorS,
@@ -260,6 +262,20 @@ function backupPubkeyFromEnv(defaultKey: Uint8Array, deskKey: Uint8Array, isMain
   return hex;
 }
 const backupPubkeyHex = backupPubkeyFromEnv(client.emulatorKey, deskPk, netProfile.isMainnet);
+assertDeskStartupConfig({
+  isMainnet: netProfile.isMainnet,
+  fundingRate,
+  deskPubkey: deskPkHex,
+  oraclePubkey: envOraclePubkey,
+  oracleBPubkey: oracleBPubkeyHex,
+  oracleCPubkey: oracleCPubkeyHex,
+  backupPubkey: backupPubkeyHex,
+  emulatorXOnlyPubkey: bytesToHex(xOnly(client.emulatorKey)),
+  backupOracleUrls,
+  v4VoidAfter,
+  collateralMin,
+  collateralMax,
+});
 
 const executorUrl = process.env.EXECUTOR_URL?.trim() ?? netProfile.executorUrl;
 let executorPromise: Promise<Executor | undefined> | null = null;

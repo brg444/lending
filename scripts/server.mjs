@@ -167,9 +167,31 @@ function keys() {
     if (envOracle === envDesk) die("ORACLE_KEY and DESK_KEY must be distinct on Bitcoin mainnet.");
     if (envAdmin.length < 16) die("Bitcoin mainnet requires ORACLE_ADMIN (>= 16 chars).");
     if (!/^[0-9a-f]{64}$/.test(backup)) die("Bitcoin mainnet requires 64-hex x-only BACKUP_EMULATOR_PUBKEY.");
+    const fundingRate = Number(process.env.DESK_FUNDING_RATE?.trim() ?? "");
+    if (!Number.isFinite(fundingRate) || fundingRate <= 0 || fundingRate > 1) {
+      die("Bitcoin mainnet requires DESK_FUNDING_RATE in (0, 1] (e.g. 0.03).");
+    }
+    const oracleB = (process.env.ORACLE_B_PUBKEY ?? "").trim().toLowerCase();
+    const oracleC = (process.env.ORACLE_C_PUBKEY ?? "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(oracleB) || !/^[0-9a-f]{64}$/.test(oracleC)) {
+      die("Bitcoin mainnet requires 64-hex x-only ORACLE_B_PUBKEY and ORACLE_C_PUBKEY.");
+    }
+    const backupUrls = (process.env.BACKUP_ORACLE_URLS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const validBackupOrigins = new Set(
+      backupUrls.filter((u) => /^https:\/\//i.test(u)).map((u) => new URL(u).origin),
+    );
+    if (validBackupOrigins.size < 2) {
+      die("Bitcoin mainnet requires BACKUP_ORACLE_URLS with at least 2 distinct https:// backup relayers.");
+    }
     const deskPub = pubkeyHexFromPriv(envDesk);
     const oraclePub = pubkeyHexFromPriv(envOracle);
-    if (backup === deskPub || backup === oraclePub) die("Backup pubkey must differ from oracle and desk pubkeys.");
+    const distinct = new Set([deskPub, oraclePub, oracleB, oracleC, backup]);
+    if (distinct.size !== 5) {
+      die("Bitcoin mainnet requires DESK_KEY, ORACLE_KEY, ORACLE_B_PUBKEY, ORACLE_C_PUBKEY, and BACKUP_EMULATOR_PUBKEY to be pairwise distinct.");
+    }
     return { oracleKey: envOracle, deskKey: envDesk, admin: envAdmin, backupPubkey: backup };
   }
   if (envOracle && envDesk && envAdmin) {
@@ -467,6 +489,7 @@ async function deskUp(key, oraclePubkey) {
   };
   for (const name of [
     "DESK_DRAIN",
+    "DESK_COLLATERAL_MIN",
     "DESK_STRIKE_CAP",
     "DESK_TOTAL_CAP",
     "DESK_SPREAD_BPS",
