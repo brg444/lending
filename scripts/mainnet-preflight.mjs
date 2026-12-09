@@ -213,13 +213,16 @@ try {
 if (deskUrl) {
   console.log(`\n=== 4. Deployed Lending Desk Verification (${deskUrl}) ===`);
   let deskInfo = null;
+  let deskNeedsFunding = false;
   try {
     const hz = await fetchJson(`${deskUrl}/healthz`);
     if (!hz.ok || !hz.body?.ok) fail("GET /healthz", `HTTP ${hz.status}`);
     else if (hz.body.network !== "bitcoin") fail("GET /healthz network", `got ${hz.body.network}`);
     else if (hz.body.oracleStale) fail("GET /healthz oracle", `stale (age=${hz.body.oracleAgeS}s)`);
-    else if (hz.body.stage !== "ready") warn("GET /healthz stage", `${hz.body.stage} (fund the desk Arkade address to reach ready)`);
-    else pass("GET /healthz", `bitcoin, stage=ready, oracleAge=${hz.body.oracleAgeS}s`);
+    else if (hz.body.stage !== "ready") {
+      deskNeedsFunding = hz.body.stage === "fund-desk";
+      warn("GET /healthz stage", `${hz.body.stage} (fund the desk Arkade address to reach ready)`);
+    } else pass("GET /healthz", `bitcoin, stage=ready, oracleAge=${hz.body.oracleAgeS}s`);
   } catch (err) {
     fail("GET /healthz", err instanceof Error ? err.message : String(err));
   }
@@ -231,9 +234,11 @@ if (deskUrl) {
     if (deskInfo.network !== "bitcoin") fail("desk /api/v1/info network", `got ${deskInfo.network}`);
     else pass("desk /api/v1/info network", "bitcoin");
 
-    const hasV4 = Array.isArray(deskInfo.vaultPrograms) && deskInfo.vaultPrograms.includes(OPTION_VAULT_V4_PROGRAM_ID);
-    const hasI2 = Array.isArray(deskInfo.intentPrograms) && deskInfo.intentPrograms.includes(OPTION_INTENT_V2_PROGRAM_ID);
-    if (!hasV4 || !hasI2) fail("desk V4/IntentV2 programs", JSON.stringify({ v: deskInfo.vaultPrograms, i: deskInfo.intentPrograms }));
+    const vaultProgs = deskInfo.supportedPrograms?.vault ?? deskInfo.vaultPrograms;
+    const intentProgs = deskInfo.supportedPrograms?.intent ?? deskInfo.intentPrograms;
+    const hasV4 = Array.isArray(vaultProgs) && vaultProgs.includes(OPTION_VAULT_V4_PROGRAM_ID);
+    const hasI2 = Array.isArray(intentProgs) && intentProgs.includes(OPTION_INTENT_V2_PROGRAM_ID);
+    if (!hasV4 || !hasI2) fail("desk V4/IntentV2 programs", JSON.stringify({ vault: vaultProgs, intent: intentProgs }));
     else pass("desk programs", `${OPTION_INTENT_V2_PROGRAM_ID} + ${OPTION_VAULT_V4_PROGRAM_ID}`);
 
     if (String(deskInfo.emulatorKey ?? "").toLowerCase() !== PINNED_MAINNET_EMULATOR_PUBKEY) {
@@ -320,6 +325,8 @@ if (deskUrl) {
         const advSats = Number(rfqRes.body.profile?.payout_amount ?? 0);
         const advUsd = ((advSats / 1e8) * (spot / 100)).toFixed(2);
         pass("indicative RFQ dry-run (kind 7, 40% LTV)", `collateral=${collateral} sats -> payout=${advSats} sats (~$${advUsd})`);
+      } else if (deskNeedsFunding && rfqRes.body?.reason === "float short") {
+        warn("indicative RFQ dry-run", "desk float is 0 sats (fund desk address, then re-run preflight to verify quoting)");
       } else {
         fail("indicative RFQ dry-run", `HTTP ${rfqRes.status}: ${JSON.stringify(rfqRes.body)}`);
       }

@@ -863,6 +863,8 @@ const handleDeskApi = createDeskApiHandler({
       hrp: netProfile.hrp,
       deskPubkey: pubkey,
       oraclePubkey,
+      oracleBPubkey: oracleBPubkeyHex,
+      oracleCPubkey: oracleCPubkeyHex,
       backupPubkey: backupPubkeyHex,
       serverKey: bytesToHex(client.serverKey),
       emulatorKey: bytesToHex(client.emulatorKey!),
@@ -872,7 +874,7 @@ const handleDeskApi = createDeskApiHandler({
       allowedKinds,
       allowedSides,
       limits: {
-        collateralMin: netProfile.collateralMin.toString(),
+        collateralMin: collateralMin.toString(),
         collateralMax: collateralMax.toString(),
         qMax: qMax.toString(),
         minTenorS,
