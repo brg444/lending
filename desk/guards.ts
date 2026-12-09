@@ -16,7 +16,8 @@ export const COIN_EXPIRY_MARGIN_S = 300;
 /** Minimum runway for a coin entering a long-dated vault that will be batch-reboarded by executord. */
 export const MIN_REBOARD_RUNWAY_S = 3_600;
 export const ORACLE_SPOT_MAX_AGE_S = 90;
-export const BASIS_MAX_BPS = 50;
+/** Max allowed oracle-vs-exchange basis (100 bps clears DIA's ~0.5% push threshold; adverseOptionSpotAndFair still prices at worst spot). */
+export const BASIS_MAX_BPS = 100;
 
 // Short tenors must outlive expiry + lag + margin; long tenors need MIN_REBOARD_RUNWAY_S for executord renewal.
 // When chaining a swap output (e.g. Satora VHTLC), `extraMinExpiryS` floors BOTH user and desk input expiries

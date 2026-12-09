@@ -483,8 +483,11 @@ async function forgetScript(rfqId: string) {
 const holdMutex = new AsyncMutex();
 const inFlightFills = new Set<string>();
 const httpRfqRpm = process.env.DESK_HTTP_RFQ_RPM?.trim() ? Number(process.env.DESK_HTTP_RFQ_RPM) : 120;
+const httpRfqPerClientRpm = process.env.DESK_HTTP_RFQ_PER_CLIENT_RPM?.trim()
+  ? Number(process.env.DESK_HTTP_RFQ_PER_CLIENT_RPM)
+  : 60;
 const httpLimiter = new RfqLimiter({
-  maxPerClient: 15,
+  maxPerClient: Number.isInteger(httpRfqPerClientRpm) && httpRfqPerClientRpm > 0 ? httpRfqPerClientRpm : 60,
   maxGlobal: Number.isInteger(httpRfqRpm) && httpRfqRpm > 0 ? httpRfqRpm : 120,
 });
 

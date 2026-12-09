@@ -44,6 +44,11 @@ test("optionSpot validates oracle freshness and exchange basis band", () => {
     optionSpot({ oracle: { cents: 9_000_000n, time: now - ORACLE_SPOT_MAX_AGE_S - 1 }, exchangeCents: 9_000_000n, now }),
     { ok: false, reason: "oracle stale" },
   );
+  const withinDiaLag = 9_000_000n + (9_000_000n * 65n) / 10_000n;
+  assert.deepEqual(
+    optionSpot({ oracle: { cents: withinDiaLag, time: now - 10 }, exchangeCents: 9_000_000n, now }),
+    { ok: true, cents: withinDiaLag },
+  );
   const wide = 9_000_000n + (9_000_000n * BigInt(BASIS_MAX_BPS + 5)) / 10_000n;
   assert.deepEqual(
     optionSpot({ oracle: { cents: wide, time: now - 10 }, exchangeCents: 9_000_000n, now }),
