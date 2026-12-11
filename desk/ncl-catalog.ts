@@ -38,6 +38,7 @@ export type NclOpenQuoteRow = {
   deadline: number;
   validUntil: number;
   exitDelay: number;
+  minCoinExpiry?: number | null;
   repaymentAmountCents: string;
   capAmountCents: string | null;
   openingLtv: number;
@@ -152,6 +153,7 @@ type OpenQuoteDbRow = {
   deadline: number;
   valid_until: number;
   exit_delay: number;
+  min_coin_expiry: number | null;
   repayment_amount_cents: string;
   cap_amount_cents: string | null;
   opening_ltv: number;
@@ -233,6 +235,7 @@ function rowToOpenQuote(r: OpenQuoteDbRow): NclOpenQuoteRow {
     deadline: r.deadline,
     validUntil: r.valid_until,
     exitDelay: r.exit_delay,
+    minCoinExpiry: r.min_coin_expiry ?? null,
     repaymentAmountCents: r.repayment_amount_cents,
     capAmountCents: r.cap_amount_cents,
     openingLtv: r.opening_ltv,
@@ -348,6 +351,7 @@ export class NclCatalog {
         deadline INTEGER NOT NULL,
         valid_until INTEGER NOT NULL,
         exit_delay INTEGER NOT NULL,
+        min_coin_expiry INTEGER,
         repayment_amount_cents TEXT NOT NULL,
         cap_amount_cents TEXT,
         opening_ltv REAL NOT NULL,
@@ -357,6 +361,13 @@ export class NclCatalog {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ncl_open_status ON ncl_open_quotes(status, deadline);
+    `);
+    try {
+      this.db.exec(`ALTER TABLE ncl_open_quotes ADD COLUMN min_coin_expiry INTEGER`);
+    } catch {
+      // Column already present on freshly created or migrated tables.
+    }
+    this.db.exec(`
 
       CREATE TABLE IF NOT EXISTS ncl_exit_quotes (
         quote_id TEXT PRIMARY KEY,
@@ -409,13 +420,13 @@ export class NclCatalog {
         quote_id, series_id, status, payout_rail, loan_amount_cents, btc_notional_sats,
         payout_amount, payout_sats_equivalent, payout_asset_id, payout_pk_script,
         user_pk, user_payout_key, intent_address, intent_pk_script,
-        deadline, valid_until, exit_delay, repayment_amount_cents, cap_amount_cents,
+        deadline, valid_until, exit_delay, min_coin_expiry, repayment_amount_cents, cap_amount_cents,
         opening_ltv, simple_apr, fill_txid, caller_key, created_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?
       )
     `);
@@ -534,6 +545,7 @@ export class NclCatalog {
       row.deadline,
       row.validUntil,
       row.exitDelay,
+      row.minCoinExpiry ?? null,
       row.repaymentAmountCents,
       row.capAmountCents,
       row.openingLtv,

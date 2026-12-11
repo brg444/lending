@@ -246,11 +246,16 @@ export class NclDeskRunner {
 
     const intentCoins = await this.deps.listScriptCoins(quote.intentPkScript);
     const collateral = BigInt(quote.btcNotionalSats);
-    const intentCoin = intentCoins.find((c) => isPureBtcCoin(c) && BigInt(c.value) >= collateral);
+    const minExpiry = quote.minCoinExpiry ?? 0;
+    const intentCoin = intentCoins.find(
+      (c) => isPureBtcCoin(c) && BigInt(c.value) >= collateral && (minExpiry <= 0 || (c.expiresAt ?? 0) >= minExpiry),
+    );
     if (!intentCoin) return false;
 
     const laneCoins = await this.deps.listScriptCoins(series.mintPkScriptHex);
-    const validLanes = laneCoins.filter((c) => coinAssetAmount(c, series.controlAssetId) === 1n);
+    const validLanes = laneCoins.filter(
+      (c) => coinAssetAmount(c, series.controlAssetId) === 1n && (minExpiry <= 0 || (c.expiresAt ?? 0) >= minExpiry),
+    );
     const laneKey = this.lanePool.acquire(validLanes.map((c) => c.outpointKey), now * 1000);
     if (!laneKey) return false;
     const mintLaneCoin = validLanes.find((c) => c.outpointKey === laneKey)!;
@@ -284,7 +289,10 @@ export class NclDeskRunner {
       if (quote.payoutRail === "btc") {
         // MM funds: payoutAmount (vout 2) + userLongCarrier (NCL_CARRIER_SATS, vout 3) + shortCarrier (NCL_CARRIER_SATS, vout 4)
         const neededSats = payoutAmount + NCL_CARRIER_SATS * 2n;
-        const selected = selectPureBtcCoins(deskCoins, neededSats, spentDeskCoins);
+        const eligibleDeskCoins = minExpiry > 0
+          ? deskCoins.filter((c) => (c.expiresAt ?? 0) >= minExpiry)
+          : deskCoins;
+        const selected = selectPureBtcCoins(eligibleDeskCoins, neededSats, spentDeskCoins);
         if (!selected) return false;
         for (const c of selected.coins) {
           mmSpends.push(this.deps.toDeskSignedSpend(c));

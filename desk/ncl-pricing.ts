@@ -248,6 +248,8 @@ export function quoteNclOpen(input: {
   minMintSats?: bigint;
   maxCollateralSats?: bigint;
   maxLoanCents?: bigint;
+  /** Optional caller-pinned exact Rail A payout sats (e.g. matching a created Satora VHTLC). */
+  pinnedPayoutAmount?: bigint;
   env: NclPricingEnv;
 }): { ok: true; quote: NclOpenQuoteCalc } | { ok: false; reason: string } {
   const { series, loanAmountCents, payoutRail, env } = input;
@@ -272,7 +274,19 @@ export function quoteNclOpen(input: {
   let btcNotionalSats: bigint;
   let payoutAmount: bigint;
   if (payoutRail === "btc") {
-    payoutAmount = payoutSatsEquivalent;
+    if (input.pinnedPayoutAmount !== undefined) {
+      if (input.pinnedPayoutAmount <= DUST_SATS) return { ok: false, reason: "too small" };
+      const diff = input.pinnedPayoutAmount > payoutSatsEquivalent
+        ? input.pinnedPayoutAmount - payoutSatsEquivalent
+        : payoutSatsEquivalent - input.pinnedPayoutAmount;
+      // Allow at most 1% drift between caller's pinned VHTLC sats and fresh spot equivalent.
+      if (diff * 100n > payoutSatsEquivalent) {
+        return { ok: false, reason: "price moved" };
+      }
+      payoutAmount = input.pinnedPayoutAmount;
+    } else {
+      payoutAmount = payoutSatsEquivalent;
+    }
     btcNotionalSats = BigInt(Math.ceil(Number(payoutAmount) / advanceFrac));
   } else {
     const scale = usdScaleFactor(input.usdDecimals ?? 2);

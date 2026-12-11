@@ -810,3 +810,119 @@ test("NCL hardening: fail-closed live verifier, paused-series exit refusal, sepa
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("NCL Satora rail pinning: enforces exact payout_amount within 1% and min_coin_expiry", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ncl-satora-pin-"));
+  const catalog = await openNclCatalog(dir);
+  try {
+    const nowSec = 1_800_000_000;
+    const expiry = BigInt(nowSec + 90 * 86_400);
+    const strike1 = 2_400_000n;
+    const strike2 = 8_000_000n;
+    const requiredExpiry = nowSec + 72 * 3_600;
+    let deskFloatExpiry = nowSec + 48 * 3_600;
+    const genVault = bindNclGenesisVault({
+      publisherPk: PUBLISHER_PK,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+    });
+
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "mm-satora",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      fundingRate: 0.02,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.55,
+      minTenorS: 300,
+      limiter: new RfqLimiter({ maxPerClient: 100, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => false,
+      getOracle: () => ({ pubkey: bytesToHex(ORACLE_A), keyMismatch: false, spot: { cents: 5_000_000n, time: nowSec } }),
+      fetchSpot: async () => ({ cents: 5_000_000n, sources: ["test"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async (minCoinExpiry) => (minCoinExpiry && deskFloatExpiry < minCoinExpiry ? 0n : 50_000_000n),
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+    });
+
+    const reg = await handler(makeReq("POST", "/v1/ncl/admin/series", {
+      isAdmin: true,
+      body: {
+        strike1: strike1.toString(),
+        strike2: strike2.toString(),
+        expiry: Number(expiry),
+        genesis_txid: "66".repeat(32),
+        placeholder_burn_txid: BURN_TXID,
+        bind_txids: [BIND_TXID_0],
+        genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+        oracle_pk: bytesToHex(ORACLE_A),
+        oracle_b: bytesToHex(ORACLE_B),
+        oracle_c: bytesToHex(ORACLE_C),
+        backup_pk_a: bytesToHex(BACKUP_A),
+        backup_pk_b: bytesToHex(BACKUP_B),
+      },
+    }));
+    assert.equal(reg?.status, 201);
+    const seriesId = String((reg!.body as { series_id: string }).series_id);
+
+    const vhtlcScript = `5120${bytesToHex(xOnlyPub(42))}`;
+
+    // $1,000 at $50,000 spot => 2,000,000 sats; pinning +5% off must fail with 409 price moved
+    const moved = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: {
+        series_id: seriesId,
+        loan_amount_cents: "100000",
+        payout_rail: "btc",
+        payout_amount: "2100000",
+        user_pk: USER_PK_HEX,
+        payout_pk_script: vhtlcScript,
+      },
+    }));
+    assert.equal(moved?.status, 409);
+
+    // Desk coins expiring too soon must fail min_coin_expiry with 503 float short
+    const tooSoon = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: {
+        series_id: seriesId,
+        loan_amount_cents: "100000",
+        payout_rail: "btc",
+        payout_amount: "2000100",
+        min_coin_expiry: requiredExpiry,
+        user_pk: USER_PK_HEX,
+        payout_pk_script: vhtlcScript,
+      },
+    }));
+    assert.equal(tooSoon?.status, 503);
+
+    // Once desk coins cover min_coin_expiry, exact pinned payout_amount and min_coin_expiry are bound & echoed
+    deskFloatExpiry = requiredExpiry + 3_600;
+    const ok = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: {
+        series_id: seriesId,
+        loan_amount_cents: "100000",
+        payout_rail: "btc",
+        payout_amount: "2000100",
+        min_coin_expiry: requiredExpiry,
+        user_pk: USER_PK_HEX,
+        payout_pk_script: vhtlcScript,
+      },
+    }));
+    assert.equal(ok?.status, 200);
+    const body = ok!.body as Record<string, unknown>;
+    assert.equal(body.payout_amount, "2000100");
+    assert.equal(body.min_coin_expiry, requiredExpiry);
+    assert.equal(body.payout_pk_script, vhtlcScript);
+  } finally {
+    catalog.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

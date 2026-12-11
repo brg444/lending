@@ -1019,7 +1019,15 @@ const handleNclApi = nclCatalog
       },
       fetchSurface: () => fetchSurface(),
       fetchForwardCurve: () => fetchForwardCurve(),
-      getDeskBtcFloatSats: async () => balance,
+      getDeskBtcFloatSats: async (minCoinExpiry) => {
+        if (!minCoinExpiry || minCoinExpiry <= 0) return balance;
+        let eligible = 0n;
+        for (const coin of deskCoins.values()) {
+          const expSec = coin.expiresAt instanceof Date ? Math.floor(coin.expiresAt.getTime() / 1000) : 0;
+          if (expSec >= minCoinExpiry) eligible += BigInt(coin.value);
+        }
+        return eligible;
+      },
       getDeskUsdFloatUnits: nclUsdAssetId
         ? async () => {
             const coins = await listIndexedNclCoins(deskScriptHex);

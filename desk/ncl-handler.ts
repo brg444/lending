@@ -92,7 +92,7 @@ export type NclDeskContext = {
   fetchSpot: (fresh?: boolean) => Promise<{ cents: bigint; sources: string[] }>;
   fetchSurface: () => Promise<SurfacePoint[]>;
   fetchForwardCurve?: () => Promise<ForwardPoint[]>;
-  getDeskBtcFloatSats: () => Promise<bigint>;
+  getDeskBtcFloatSats: (minCoinExpiry?: number) => Promise<bigint>;
   getDeskUsdFloatUnits?: () => Promise<bigint>;
   /** Optional live series verification hook (e.g. `verifyNclSeriesLive` against indexer) called during admin registration. */
   verifySeriesLive?: (series: NclRegisteredSeries) => Promise<{ ok: boolean; errors: string[] }>;
@@ -258,6 +258,7 @@ function openQuoteView(row: NclOpenQuoteRow, mmId: string, series: NclRegistered
     deadline: row.deadline,
     valid_until: row.validUntil,
     exit_delay: row.exitDelay,
+    ...(row.minCoinExpiry != null ? { min_coin_expiry: row.minCoinExpiry } : {}),
     fill_txid: row.fillTxid,
   };
 }
@@ -684,6 +685,23 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         return { status: 400, body: { error: "invalid user_pk" } };
       }
 
+      const rawPinnedPayout = body.payout_amount !== undefined && body.payout_amount !== null
+        ? parsePositiveBigInt(body.payout_amount)
+        : undefined;
+      if (body.payout_amount !== undefined && body.payout_amount !== null && !rawPinnedPayout) {
+        return { status: 400, body: { error: "invalid payout_amount" } };
+      }
+      const pinnedPayoutAmount: bigint | undefined = rawPinnedPayout ?? undefined;
+      if (pinnedPayoutAmount !== undefined && rawRail !== "btc") {
+        return { status: 400, body: { error: "payout_amount override is only supported on btc rail" } };
+      }
+      const minCoinExpiryRaw = body.min_coin_expiry !== undefined && body.min_coin_expiry !== null
+        ? Number(body.min_coin_expiry)
+        : undefined;
+      if (minCoinExpiryRaw !== undefined && (!Number.isSafeInteger(minCoinExpiryRaw) || minCoinExpiryRaw <= now)) {
+        return { status: 400, body: { error: "invalid min_coin_expiry" } };
+      }
+
       const market = await resolveMarketEnvForSeries(series, !preview);
       if (!market.ok) return { status: market.httpStatus, body: { error: market.reason } };
 
@@ -695,10 +713,15 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         minMintSats: ctx.minMintSats ?? NCL_MIN_MINT_SATS,
         maxCollateralSats: ctx.maxCollateralSats ?? Q_MAX,
         maxLoanCents: ctx.maxLoanCents,
+        pinnedPayoutAmount,
         env: market.env,
       });
       if (!priced.ok) {
-        const status = priced.reason === "funding rate" || priced.reason === "spot unavailable" ? 503 : 400;
+        const status = priced.reason === "funding rate" || priced.reason === "spot unavailable"
+          ? 503
+          : priced.reason === "price moved"
+            ? 409
+            : 400;
         return { status, body: { error: priced.reason } };
       }
 
@@ -765,7 +788,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         }
       }
       if (q.payoutRail === "btc") {
-        const btcFloat = await ctx.getDeskBtcFloatSats();
+        const btcFloat = await ctx.getDeskBtcFloatSats(minCoinExpiryRaw);
         const reserved = ctx.catalog.activeOpenBtcOutlaySats(now) + ctx.catalog.activeExitBtcOutlaySats(now);
         if (reserved + q.payoutAmount + DUST_SATS * 4n > btcFloat) {
           return { status: 503, body: { error: "float short" } };
@@ -823,6 +846,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         deadline,
         validUntil: deadline,
         exitDelay: Number(exitDelay),
+        minCoinExpiry: minCoinExpiryRaw ?? null,
         repaymentAmountCents: q.repaymentAmountCents.toString(),
         capAmountCents: q.capAmountCents ? q.capAmountCents.toString() : null,
         openingLtv: q.openingLtv,
