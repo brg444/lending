@@ -456,6 +456,8 @@ async function refreshFloat() {
   deskCoins.clear();
   for (const vtxo of fresh.vtxos ?? []) {
     if (vtxo.isSpent || vtxo.spentBy || vtxo.isUnrolled) continue;
+    // Never count or spend asset-carrying VTXOs (e.g. NCL Short/Long/USD tokens) as pure-BTC float.
+    if (vtxo.assets && vtxo.assets.length > 0) continue;
     const expiresAt = vtxo.expiresAt instanceof Date
       ? vtxo.expiresAt
       : typeof vtxo.expiresAt === "number" && Number.isFinite(vtxo.expiresAt)
