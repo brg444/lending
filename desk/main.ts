@@ -75,6 +75,7 @@ import { adverseOptionSpotAndFair, coinOutlives, optionFillAllowed, optionSpot }
 import { maintainDeskCoins } from "./maintain.ts";
 import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
 import {
+  computeNclQuotingBlockers,
   createNclApiHandler,
   type NclAdminAlert,
   type NclAdminOracleHealth,
@@ -966,6 +967,7 @@ async function housekeeping() {
     if (nclRunner) {
       await nclRunner.tick().catch((err) => console.error("ncl tick", err instanceof Error ? err.message : err));
     }
+    await checkNclQuotingHealth().catch(() => undefined);
   } finally {
     polling = false;
   }
@@ -1216,6 +1218,101 @@ async function queryLongHolderSummary(series: { longAssetId: string; vaultPkScri
   };
 }
 
+const deskStartedAtSec = Math.floor(Date.now() / 1000);
+let quotingBlockedSince: number | null = null;
+let quotingBlockedAlert: NclAdminAlert | null = null;
+let cachedUsdFloatCheck: { at: number; units: bigint } | null = null;
+
+async function checkNclQuotingHealth(): Promise<void> {
+  if (!nclCatalog) return;
+  const nowS = Math.floor(Date.now() / 1000);
+  if (nowS - deskStartedAtSec < 60) return;
+
+  const surf = surfaceStatus();
+  const oracleAgeS = oracleSpot ? Math.max(0, nowS - oracleSpot.time) : null;
+  const basisBps =
+    spot && spot.cents > 0n && oracleSpot && oracleSpot.cents > 0n
+      ? Math.round((Math.abs(Number(oracleSpot.cents - spot.cents)) / Number(spot.cents)) * 10_000)
+      : null;
+
+  const reservedBtc = nclCatalog.activeOpenBtcOutlaySats(nowS) + nclCatalog.activeExitBtcOutlaySats(nowS);
+  const freeBtc = balance > reservedBtc ? balance - reservedBtc : 0n;
+
+  let usdTotalUnits = 0n;
+  if (nclUsdAssetId) {
+    if (!cachedUsdFloatCheck || nowS - cachedUsdFloatCheck.at >= 30) {
+      const target = nclUsdAssetId.toLowerCase();
+      const coins = await listIndexedVtxosMeta([deskScriptHex]).catch(() => null);
+      if (coins) {
+        const units = coins.reduce(
+          (sum, c) => sum + c.assets.filter((a) => a.assetId === target).reduce((s, a) => s + a.amount, 0n),
+          0n,
+        );
+        cachedUsdFloatCheck = { at: nowS, units };
+      }
+    }
+    usdTotalUnits = cachedUsdFloatCheck?.units ?? 0n;
+  }
+  const reservedUsd = nclCatalog.activeOpenUsdOutlayUnits(nowS);
+  const freeUsd = usdTotalUnits > reservedUsd ? usdTotalUnits - reservedUsd : 0n;
+  const quotableSeries = nclCatalog.listSeries({ activeOnly: true, acceptingOpensOnly: true, nowSec: nowS });
+
+  const blockers = computeNclQuotingBlockers({
+    draining,
+    fundingRate,
+    oracleKeyMismatch,
+    spotDiaAgeS: oracleAgeS,
+    spotExchangeCents: spot ? spot.cents : null,
+    basisBps,
+    deribitSource: volOverride != null ? "override" : "deribit",
+    deribitSurfacePoints: surf.points,
+    quotableSeriesCount: quotableSeries.length,
+    freeBtcSats: freeBtc,
+    usdEnabled: Boolean(nclUsdAssetId),
+    usdDecimals: nclUsdDecimals,
+    freeUsdUnits: freeUsd,
+  });
+  const unexpected = blockers.filter((b) => b !== "draining");
+  if (unexpected.length === 0) {
+    quotingBlockedSince = null;
+    quotingBlockedAlert = null;
+    return;
+  }
+  if (quotingBlockedSince === null) {
+    quotingBlockedSince = nowS;
+    return;
+  }
+  if (nowS - quotingBlockedSince < 60) return;
+
+  const severity: "warning" | "critical" =
+    unexpected.includes("oracle_key_mismatch") || unexpected.includes("float_shortfall") ? "critical" : "warning";
+  const alert: NclAdminAlert = {
+    id: `quoting_blocked:${unexpected.slice().sort().join(",")}`,
+    severity,
+    kind: "quoting_blocked",
+    seriesId: null,
+    message: `Desk cannot quote new NCL loans (${unexpected.join(", ")}) for ${nowS - quotingBlockedSince}s`,
+    firstSeenAt: quotingBlockedSince,
+    lastSeenAt: nowS,
+    details: {
+      blockers: unexpected,
+      freeBtcSats: freeBtc.toString(),
+      freeUsdUnits: freeUsd.toString(),
+    },
+  };
+  quotingBlockedAlert = alert;
+  void alertWebhook.send({
+    id: alert.id,
+    severity: alert.severity,
+    kind: alert.kind,
+    source: "desk",
+    network: netProfile.id,
+    message: alert.message,
+    occurredAt: nowS,
+    details: alert.details,
+  });
+}
+
 const nclRunner = nclCatalog
   ? new NclDeskRunner({
       catalog: nclCatalog,
@@ -1237,6 +1334,18 @@ const nclRunner = nclCatalog
           message: `Urgent ${alert.kind} expiry on ${alert.symbol} (${alert.outpointKey}): ${alert.secondsRemaining}s remaining`,
           occurredAt: Math.floor(Date.now() / 1000),
           details: alert as unknown as Record<string, unknown>,
+        });
+      },
+      onOperationalAlert: (alert) => {
+        void alertWebhook.send({
+          id: alert.id,
+          severity: alert.severity,
+          kind: alert.kind,
+          source: "desk",
+          network: netProfile.id,
+          message: alert.message,
+          occurredAt: alert.lastSeenAt,
+          details: alert.details,
         });
       },
       listScriptCoins: listIndexedNclCoins,
@@ -1358,7 +1467,9 @@ const handleNclApi = nclCatalog
       getAllSeriesInventory: () => loadAllNclSeriesInventory(),
       inspectExpiryMaturity: (expiry, expectedOracles) => inspectNclExpiryMaturity(expiry, expectedOracles),
       getLongHolderSummary: (series) => queryLongHolderSummary(series),
-      triggerSeriesShortRedeem: nclRunner ? (series) => nclRunner.redeemSeriesShorts(series) : undefined,
+      triggerSeriesShortRedeem: nclRunner
+        ? (series) => nclRunner.redeemSeriesShorts(series, Math.floor(Date.now() / 1000), { force: true })
+        : undefined,
       getAdminStatusSnapshot: async (nowS): Promise<NclAdminStatusInput> => {
         await refreshAllOraclesHealth();
         const nowMs = Date.now();
@@ -1468,6 +1579,12 @@ const handleNclApi = nclCatalog
             lastSeenAt: item.lastSeenAt,
             details: item.alert as unknown as Record<string, unknown>,
           });
+        }
+        for (const alert of telemetry?.activeOperationalAlerts.values() ?? []) {
+          alerts.push(alert);
+        }
+        if (quotingBlockedAlert) {
+          alerts.push(quotingBlockedAlert);
         }
         for (const o of oracleHealthSlots) {
           for (const eq of o.equivocationAlerts) {

@@ -5,16 +5,20 @@
  *   3. Publishes a real 1-lane short-expiry NCL series (next 300s boundary >= now + 90s).
  *   4. Exercises expired NclOpenIntentV1 cancel/refund (`cancelCltv` with lockTime + sequence) live!
  *   5. Exercises atomic open (`NclOpenIntentV1.finalize`) creating live Vault + Mint lane + Long/Short tokens.
- *   6. Exercises live separated vault & mint-lane `reboard` intents (`NclDeskRunner.renewExpiringSeriesVtxos`) against `emulator.mutinynet.arkade.sh`!
+ *   6. Boots an in-process desk API + `NclDeskRunner` with read/write admin token split, exercises separated
+ *      vault & mint-lane `reboard` intents (`runner.renewExpiringSeriesVtxos`) against `emulator.mutinynet.arkade.sh`,
+ *      and verifies `GET /v1/ncl/admin/{status,quotes,exposure,maturity}` with `DESK_ADMIN_READ` (plus 401/403 checks).
  *   7. Waits for maturity, verifies all 3 oracles converge on ONE canonical DIA fixing via peer protocol,
- *      redeems Long with quorum (A, B) (`NclVaultV1.redeemLong`), and redeems Short with quorum (B, C)
- *      (`NclVaultV1.redeemShort`), draining the vault to 0 sats with exact conservation!
+ *      redeems Long with quorum (A, B) (`NclVaultV1.redeemLong`), lets `runner.redeemMaturedShorts()` automatically
+ *      redeem the desk's Shorts (`NclVaultV1.redeemShort` + `ncl_redemptions` persistence), and confirms
+ *      `/v1/ncl/admin/maturity` and `/v1/ncl/admin/exposure` reflect the redeemed state!
  *   8. Always (`finally`) sweeps all remaining sats back to the funder wallet and cleans up.
  */
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -38,11 +42,21 @@ import {
 import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { base64 } from "@scure/base";
 
-import { openNclCatalog } from "../desk/ncl-catalog.ts";
+import type { AdminRole } from "../desk/api.ts";
+import { openNclCatalog, type NclCatalog } from "../desk/ncl-catalog.ts";
+import {
+  createNclApiHandler,
+  type NclAdminStatusInput,
+  type NclExpiryMaturityReport,
+  type NclExpiryOracleSlotReport,
+  type NclSeriesInventory,
+} from "../desk/ncl-handler.ts";
 import { NclDeskRunner, type NclIndexedCoin } from "../desk/ncl-runner.ts";
+import { RfqLimiter } from "../desk/rate-limit.ts";
 import { createOracle } from "../oracle/service.ts";
 import { EXIT } from "../protocol/constants.ts";
 import { centsOf, fetchPinnedIntent } from "../protocol/dia.ts";
+import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
 import { bindNclGenesisVault, bindNclOpenIntent, bindNclSeries } from "../protocol/ncl-contracts.ts";
 import {
@@ -62,6 +76,7 @@ import {
   signNclGenesisBind,
 } from "../protocol/ncl-tx.ts";
 import { virtualTxsById } from "../protocol/virtual-txs.ts";
+import { fetchNclQuorumFixing } from "../settle/oracle.ts";
 import { parseOracleFixing } from "../settle/option-oracle.ts";
 
 const ARK_URL = process.env.ARK_URL?.trim() || "https://mutinynet.arkade.sh";
@@ -220,6 +235,8 @@ async function main() {
 
   const rootDir = await mkdtemp(path.join(tmpdir(), "ncl-lifecycle-e2e-"));
   const oracles: { close: () => Promise<void> }[] = [];
+  let catalog: NclCatalog | null = null;
+  let deskServer: http.Server | null = null;
   const smokePriv = loadSmokeKey();
   const smoke = await createEphemeralWallet(smokePriv, ark, indexer, serverKey);
   const userPriv = randomBytes(32);
@@ -532,11 +549,12 @@ async function main() {
     console.log(`  [OK] LIVE atomic open filled -> txid=${openFillTxid.slice(0, 12)}...`);
 
     // -----------------------------------------------------------------------
-    // 6. LIVE PATH 3: Separated Vault + Mint-Lane Batch Renewal (`reboard`)
+    // 6. LIVE PATH 3: Boot in-process Desk API + Runner -> Reboard + Read-Token Admin API Verification
     // -----------------------------------------------------------------------
-    console.log("\n[6] Testing live separated Vault & Mint-Lane batch renewal intents against emulator...");
-    const catalog = await openNclCatalog(path.join(rootDir, "catalog"));
+    console.log("\n[6] Booting in-process desk API + runner for reboard & admin read-API verification...");
+    catalog = await openNclCatalog(path.join(rootDir, "catalog"));
     const sid = nclSeriesId({ network: "mutinynet", strike1, strike2, expiry });
+    const oracleUrls: readonly [string, string, string] = [urlA, urlB, urlC];
     catalog.registerSeries({
       seriesId: sid,
       symbol: formatNclSeriesSymbol({ strike1, strike2, expiry }),
@@ -563,6 +581,7 @@ async function main() {
       backupPkB: bytesToHex(backupPkB),
       emergencyDelay: Number(NCL_MIN_EMERGENCY_DELAY_S),
       active: true,
+      acceptingOpens: true,
       createdAt: now0,
     });
     const submittedIntents: unknown[] = [];
@@ -578,7 +597,21 @@ async function main() {
       listScriptCoins: (sc) => listIndexedCoins(indexer, sc),
       listDeskCoins: () => listIndexedCoins(indexer, desk.pkScriptHex),
       toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: desk.script.forfeit(), tapTree: desk.script.encode(), expiresAt: coin.expiresAt }),
-      submitCovenantTx: async () => "00".repeat(32),
+      submitCovenantTx: async (built) => {
+        let arkTx = built.arkTx;
+        let checkpoints = built.checkpoints;
+        if (built.signIndexes.length > 0) {
+          arkTx = await desk.identity.sign(arkTx, built.signIndexes);
+          checkpoints = await Promise.all(
+            checkpoints.map((cp, i) => (built.signIndexes.includes(i) ? desk.identity.sign(cp, [0]) : Promise.resolve(cp))),
+          );
+        }
+        const submitted = await emulator.submitTx(
+          base64.encode(arkTx.toPSBT()),
+          checkpoints.map((cp) => base64.encode(cp.toPSBT())),
+        );
+        return finalizeCheckpoints(ark, submitted.signedArkTx, submitted.signedCheckpointTxs ?? []);
+      },
       submitReboardIntent: async (proof) => {
         await emulator.submitIntent({
           proof: base64.encode(proof.proofTx.toPSBT()),
@@ -586,19 +619,294 @@ async function main() {
         });
         submittedIntents.push(proof.message);
       },
+      fetchQuorumFixing: async (s) => {
+        const expected: readonly [string, string, string] = [s.oraclePk, s.oracleB, s.oracleC];
+        const res = await fetchNclQuorumFixing(oracleUrls, Number(s.expiry), expected, AbortSignal.timeout(8_000));
+        return res.quorum;
+      },
       log: (m) => console.log(`  [runner] ${m}`),
     });
+
+    const writeToken = randomBytes(24).toString("hex");
+    const readToken = randomBytes(24).toString("hex");
+    let deskDraining = false;
+    const tokenMatches = (presented: string, expected: string) =>
+      presented.length > 0
+      && expected.length > 0
+      && timingSafeEqual(createHash("sha256").update(presented).digest(), createHash("sha256").update(expected).digest());
+    const resolveRole = (authHeader: string | undefined): AdminRole => {
+      const presented = authHeader?.startsWith("Bearer ") ? authHeader.slice("Bearer ".length) : "";
+      if (tokenMatches(presented, writeToken)) return "write";
+      if (tokenMatches(presented, readToken)) return "read";
+      return "none";
+    };
+
+    const loadInventory = async (): Promise<Map<string, NclSeriesInventory>> => {
+      const [deskVtxos, vaultVtxos] = await Promise.all([
+        listIndexedCoins(indexer, desk.pkScriptHex),
+        listIndexedCoins(indexer, bytesToHex(series.vaultPkScript)),
+      ]);
+      const sumAsset = (coins: NclIndexedCoin[], assetId: string) =>
+        coins.reduce(
+          (sum, c) => sum + (c.assets ?? []).filter((a) => a.assetId === assetId).reduce((s, a) => s + a.amount, 0n),
+          0n,
+        );
+      const vaultTotalSats = vaultVtxos
+        .filter((c) => !c.assets || c.assets.length === 0)
+        .reduce((sum, c) => sum + BigInt(c.value), 0n);
+      const map = new Map<string, NclSeriesInventory>();
+      map.set(sid, {
+        deskShortSats: sumAsset(deskVtxos, assetIds.shortAssetId),
+        deskLongSats: sumAsset(deskVtxos, assetIds.longAssetId),
+        vaultTotalSats,
+      });
+      return map;
+    };
+
+    const handleNcl = createNclApiHandler({
+      catalog,
+      mmId: `desk-e2e:${desk.pkHex.slice(0, 12)}`,
+      network: "mutinynet",
+      hrp: networks.mutinynet.hrp,
+      deskPkHex: desk.pkHex,
+      deskScriptHex: desk.pkScriptHex,
+      serverKey,
+      emulatorKey,
+      defaultBackupPkA: bytesToHex(backupPkA),
+      defaultBackupPkB: bytesToHex(backupPkB),
+      fundingRate: 0.03,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.65,
+      minTenorS: 30,
+      seriesExposureCapSats: 50_000_000n,
+      totalExposureCapSats: 100_000_000n,
+      limiter: new RfqLimiter({ maxPerClient: 60, windowMs: 60_000 }),
+      isDraining: () => deskDraining,
+      setDraining: (next) => {
+        deskDraining = next;
+      },
+      getOracle: () => ({
+        pubkey: pubA,
+        keyMismatch: false,
+        spot: { price: dia.price, cents: liveSpotCents, time: Math.floor(Date.now() / 1000) },
+      }),
+      fetchSpot: async () => ({ cents: liveSpotCents, sources: ["dia-e2e"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => {
+        const coins = await listIndexedCoins(indexer, desk.pkScriptHex);
+        return coins.filter((c) => !c.assets || c.assets.length === 0).reduce((s, c) => s + BigInt(c.value), 0n);
+      },
+      getAllSeriesInventory: loadInventory,
+      inspectExpiryMaturity: async (exp, expected): Promise<NclExpiryMaturityReport> => {
+        const fetched = await fetchNclQuorumFixing(oracleUrls, exp, expected, AbortSignal.timeout(8_000));
+        const slots = [0, 1, 2].map((slot) => {
+          const f = fetched.fixings[slot];
+          const err = fetched.errors[slot];
+          return {
+            slot: slot as 0 | 1 | 2,
+            pubkey: expected[slot]!,
+            url: oracleUrls[slot]!,
+            status: f ? "signed" : err ? "waiting" : "unreachable",
+            cents: f ? f.cents.toString() : null,
+            diaTime: f ? f.time : null,
+            error: err,
+          };
+        }) as [NclExpiryOracleSlotReport, NclExpiryOracleSlotReport, NclExpiryOracleSlotReport];
+        return {
+          oracles: slots,
+          quorum: fetched.quorum
+            ? {
+                reached: true,
+                pair: [fetched.quorum.oracleIdx1, fetched.quorum.oracleIdx2],
+                cents: fetched.quorum.fixing.cents.toString(),
+                diaTime: fetched.quorum.fixing.time,
+                diaRawPrice: fetched.quorum.fixing.price.toString(),
+              }
+            : { reached: false, pair: null, cents: null, diaTime: null, diaRawPrice: null },
+        };
+      },
+      triggerSeriesShortRedeem: (s) => runner.redeemSeriesShorts(s, Math.floor(Date.now() / 1000), { force: true }),
+      getAdminStatusSnapshot: async (nowS): Promise<NclAdminStatusInput> => {
+        const [deskCoinsNow, vaultCoinsNow, laneCoinsNow] = await Promise.all([
+          listIndexedCoins(indexer, desk.pkScriptHex),
+          listIndexedCoins(indexer, bytesToHex(series.vaultPkScript)),
+          listIndexedCoins(indexer, bytesToHex(series.mintPkScript)),
+        ]);
+        const pureDesk = deskCoinsNow.filter((c) => !c.assets || c.assets.length === 0);
+        const telemetry = runner.getUpkeepTelemetry();
+        const toCoin = (c: NclIndexedCoin) => ({
+          outpoint: c.outpointKey,
+          valueSats: String(c.value),
+          createdAt: null,
+          expiresAt: c.expiresAt ?? null,
+          secondsRemaining: c.expiresAt != null ? c.expiresAt - nowS : null,
+          inRenewalWindow: c.expiresAt != null && c.expiresAt - nowS <= telemetry.renewalWindowS,
+          urgent: c.expiresAt != null && c.expiresAt - nowS <= telemetry.urgentExpiryAlertS,
+          lastRenewalAt: telemetry.coinTelemetry.get(c.outpointKey)?.lastRenewalAt ?? null,
+          renewalStatus: "healthy" as const,
+          failureCount: telemetry.coinTelemetry.get(c.outpointKey)?.failureCount ?? 0,
+          lastError: telemetry.coinTelemetry.get(c.outpointKey)?.lastError ?? null,
+          nextRetryAt: telemetry.coinTelemetry.get(c.outpointKey)?.nextRetryAt ?? null,
+        });
+        return {
+          commit: "e2e",
+          spotExchangeCents: liveSpotCents,
+          spotExchangeAgeS: 0,
+          spotExchangeSources: ["dia-e2e"],
+          spotDiaCents: liveSpotCents,
+          spotDiaAgeS: 0,
+          deribit: {
+            source: "override",
+            volOverride: 0.65,
+            surfacePoints: 0,
+            surfaceAgeS: null,
+            surfaceError: null,
+            forwardPoints: 0,
+            forwardAgeS: null,
+          },
+          oracles: [0, 1, 2].map((slot) => ({
+            slot: slot as 0 | 1 | 2,
+            pubkey: [pubA, pubB, pubC][slot]!,
+            url: oracleUrls[slot]!,
+            reachable: true,
+            keyMismatch: false,
+            latestCents: liveSpotCents.toString(),
+            latestAgeS: 0,
+            equivocationAlerts: [],
+            checkedAt: nowS,
+            error: null,
+          })),
+          btcFloat: {
+            pureSats: pureDesk.reduce((s, c) => s + BigInt(c.value), 0n),
+            coinCount: pureDesk.length,
+            minCoinExpiry: null,
+            maxCoinExpiry: null,
+          },
+          usdFloat: { totalUnits: 0n, coinCount: 0 },
+          upkeep: [{
+            seriesId: sid,
+            symbol: formatNclSeriesSymbol({ strike1, strike2, expiry }),
+            expiry: Number(expiry),
+            active: true,
+            acceptingOpens: true,
+            lanes: { total: laneCoinsNow.length, free: laneCoinsNow.length, leased: 0, fundedWaiting: 0 },
+            vaultCoins: vaultCoinsNow.filter((c) => !c.assets || c.assets.length === 0).map(toCoin),
+            laneCoins: laneCoinsNow.map(toCoin),
+          }],
+          alerts: [...telemetry.activeOperationalAlerts.values()],
+        };
+      },
+    });
+
+    const deskPort = await getFreePort();
+    const deskBaseUrl = `http://127.0.0.1:${deskPort}`;
+    deskServer = http.createServer((req, res) => {
+      void (async () => {
+        const parsed = new URL(req.url ?? "/", deskBaseUrl);
+        const role = resolveRole(req.headers.authorization);
+        const apiRes = await handleNcl({
+          method: req.method ?? "GET",
+          pathname: parsed.pathname,
+          searchParams: parsed.searchParams,
+          callerKey: "ip:198.51.100.77",
+          isAdmin: role === "write",
+          adminRole: role,
+          readBody: () =>
+            new Promise((resolve, reject) => {
+              const chunks: Buffer[] = [];
+              req.on("data", (c: Buffer) => chunks.push(c));
+              req.on("end", () => {
+                try {
+                  resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+                } catch (err) {
+                  reject(err);
+                }
+              });
+              req.on("error", reject);
+            }),
+        });
+        const out = apiRes ?? { status: 404, body: { error: "not found" } };
+        res.writeHead(out.status, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(out.body));
+      })();
+    });
+    await new Promise<void>((resolve) => deskServer!.listen(deskPort, "127.0.0.1", () => resolve()));
+
+    const adminGet = async (p: string, token: string | null = readToken) => {
+      const res = await fetch(`${deskBaseUrl}${p}`, {
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+      });
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+    const adminPost = async (p: string, body: unknown, token: string | null = readToken) => {
+      const res = await fetch(`${deskBaseUrl}${p}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+
     const renewRes = await runner.renewExpiringSeriesVtxos(Math.floor(Date.now() / 1000));
-    catalog.close();
     assert.equal(renewRes.renewedCoins, 2, `expected 2 renewed coins (vault + mint lane), got ${renewRes.renewedCoins}`);
     assert.equal(submittedIntents.length, 2, "expected 2 separate reboard intents (1 vault + 1 mint lane)");
     console.log(`  [OK] LIVE separated reboard intents ACCEPTED by emulator.mutinynet.arkade.sh (${renewRes.renewedCoins} legs: 1 vault + 1 mint lane)`);
 
+    // Exercise preview + refusal quote events, then verify read-token admin endpoints and write-route 403s
+    const previewRes = await adminPost("/v1/ncl/quote", {
+      series_id: sid,
+      loan_amount_cents: "500",
+      payout_rail: "btc",
+      preview: true,
+    }, null);
+    assert.equal(previewRes.status, 200, `expected preview quote 200, got ${previewRes.status}: ${JSON.stringify(previewRes.body)}`);
+    const refusalRes = await adminPost("/v1/ncl/quote", {
+      series_id: "0000000000000000",
+      loan_amount_cents: "500",
+      preview: true,
+    }, null);
+    assert.equal(refusalRes.status, 404);
+    catalog.flushQuoteEvents();
+
+    // Auth boundary checks: unauthenticated -> 401; read token on write endpoints -> 403
+    assert.equal((await adminGet("/v1/ncl/admin/status", null)).status, 401);
+    assert.equal((await adminPost("/v1/ncl/admin/drain", { draining: true }, readToken)).status, 403);
+    assert.equal((await adminPost(`/v1/ncl/admin/series/${sid}/state`, { accepting_opens: false }, readToken)).status, 403);
+    assert.equal((await adminPost(`/v1/ncl/admin/maturity/${sid}/redeem`, {}, readToken)).status, 403);
+
+    const statusRes = await adminGet("/v1/ncl/admin/status");
+    assert.equal(statusRes.status, 200);
+    const statusOracles = statusRes.body.oracles as Array<{ slot: number; reachable: boolean }>;
+    const statusUpkeep = statusRes.body.upkeep as Array<{ series_id: string; vault_coins: unknown[]; lane_coins: unknown[] }>;
+    assert.equal(statusOracles.length, 3);
+    assert.equal(statusUpkeep.length, 1);
+    assert.equal(statusUpkeep[0]!.series_id, sid);
+    assert.ok(statusUpkeep[0]!.vault_coins.length >= 1 && statusUpkeep[0]!.lane_coins.length >= 1);
+
+    const quotesRes = await adminGet("/v1/ncl/admin/quotes");
+    assert.equal(quotesRes.status, 200);
+    const qSummary = quotesRes.body.summary_24h as { previews: number; refused: number };
+    assert.ok(qSummary.previews >= 1 && qSummary.refused >= 1);
+    const storedEvents = catalog.listQuoteEvents({ sinceSec: 0, limit: 20 }).events;
+    assert.ok(storedEvents.every((e) => !String(e.callerKey ?? "").includes("198.51.100.77")), "raw IP must not be persisted");
+
+    const expBefore = await adminGet("/v1/ncl/admin/exposure");
+    assert.equal(expBefore.status, 200);
+    const expSeriesBefore = (expBefore.body.series as Array<{ series_id: string; live_short_sats: string; vault_total_sats: string }>)
+      .find((s) => s.series_id === sid);
+    assert.equal(expSeriesBefore?.live_short_sats, NCL_MIN_MINT_SATS.toString());
+    assert.equal(expSeriesBefore?.vault_total_sats, NCL_MIN_MINT_SATS.toString());
+    console.log("  [OK] Admin read APIs (/status, /quotes, /exposure) verified with DESK_ADMIN_READ (write routes 403, raw IPs redacted)");
+
     // -----------------------------------------------------------------------
-    // 7. LIVE PATH 4: Wait for Maturity -> 3-Oracle Peer Agreement -> 2-of-3 Redemption!
+    // 7. LIVE PATH 4: Wait for Maturity -> 3-Oracle Peer Agreement -> Automated Desk Redemption!
     // -----------------------------------------------------------------------
     const waitSec = Math.max(0, Number(expiry) - Math.floor(Date.now() / 1000));
-    console.log(`\n[7] Waiting ${waitSec + 20}s for maturity (${expiry}) & 3-oracle peer quorum convergence...`);
+    console.log(`\n[7] Waiting ${waitSec + Number(FIX_EXPIRY_LAG)}s for maturity (${expiry}) & 3-oracle peer quorum convergence...`);
     let fixA: ReturnType<typeof parseOracleFixing> = null;
     let fixB: ReturnType<typeof parseOracleFixing> = null;
     let fixC: ReturnType<typeof parseOracleFixing> = null;
@@ -621,6 +929,9 @@ async function main() {
     assert.equal(fixA.price, fixC.price, "Oracle C must agree with Oracle A on exact DIA price");
     assert.equal(fixA.time, fixB.time, "Oracle B must agree with Oracle A on exact DIA timestamp");
     assert.equal(fixA.time, fixC.time, "Oracle C must agree with Oracle A on exact DIA timestamp");
+    while (Math.floor(Date.now() / 1000) < Number(expiry) + Number(FIX_EXPIRY_LAG)) {
+      await sleep(1_000);
+    }
     const stCents = centsOf(fixA.price);
     const expectedLong = nclLongPayoff({ qty: NCL_MIN_MINT_SATS, strike1, strike2, price: stCents });
     const expectedShort = nclShortPayoff({ qty: NCL_MIN_MINT_SATS, strike1, strike2, price: stCents });
@@ -671,42 +982,26 @@ async function main() {
     ]);
     console.log(`  [OK] LIVE redeemLong (Quorum A+B) paid ${expectedLong} sats (+330 carrier) -> txid=${rlTxid.slice(0, 12)}...`);
 
-    // 7b. Desk redeems Short with DIFFERENT Quorum Pair (1, 2) = (Oracle B, Oracle C)!
-    const [vaultCoinsAfter, deskCoinsAfter] = await Promise.all([
-      listIndexedCoins(indexer, bytesToHex(series.vaultPkScript)),
-      listIndexedCoins(indexer, desk.pkScriptHex),
-    ]);
-    const vaultRem = vaultCoinsAfter.find((c) => c.txid === rlTxid)!;
-    const deskShortCoin = deskCoinsAfter.find((c) => (c.assets ?? []).some((a) => a.assetId === assetIds.shortAssetId))!;
-    const redeemShortBuilt = buildNclVaultRedeem({
-      series,
-      side: "short",
-      vaultCoin: { txid: vaultRem.txid, vout: vaultRem.vout, value: BigInt(vaultRem.value), prevTx: vaultRem.prevTx },
-      tokenSpends: [{
-        coin: { txid: deskShortCoin.txid, vout: deskShortCoin.vout, value: BigInt(deskShortCoin.value), prevTx: deskShortCoin.prevTx },
-        tapLeafScript: desk.script.forfeit(),
-        tapTree: desk.script.encode(),
-      }],
-      tokenInputs: [{ tokenSpendIndex: 0, amount: NCL_MIN_MINT_SATS }],
-      burnQty: NCL_MIN_MINT_SATS,
-      recipientPkScript: desk.pkScript,
-      fixing: { price: fixB.price, time: BigInt(fixB.time), nonce: fixB.nonce, intentExpiry: BigInt(fixB.intentExpiry), sig: fixB.sig },
-      quorum: [{ idx: 1, sig: fixB.oracleSig }, { idx: 2, sig: fixC.oracleSig }],
-      checkpoint,
-    });
-    const signedRSArk = await desk.identity.sign(redeemShortBuilt.arkTx, redeemShortBuilt.signIndexes);
-    const signedRSCps = await Promise.all(
-      redeemShortBuilt.checkpoints.map((cp, i) => (redeemShortBuilt.signIndexes.includes(i) ? desk.identity.sign(cp, [0]) : Promise.resolve(cp))),
-    );
-    const rsSubmit = await emulator.submitTx(
-      base64.encode(signedRSArk.toPSBT()),
-      signedRSCps.map((cp) => base64.encode(cp.toPSBT())),
-    );
-    const rsTxid = await finalizeCheckpoints(
-      ark,
-      rsSubmit.signedArkTx,
-      rsSubmit.signedCheckpointTxs ?? [],
-    );
+    // 7b. Verify /v1/ncl/admin/maturity shows quorum reached & ready, then let runner.redeemMaturedShorts() run automatically!
+    const matBefore = await adminGet("/v1/ncl/admin/maturity");
+    assert.equal(matBefore.status, 200);
+    const expEntryBefore = (matBefore.body.expiries as Array<{
+      expiry: number;
+      quorum: { reached: boolean };
+      series: Array<{ series_id: string; desk_redemption_status: string; desk_short_held_sats: string }>;
+    }>).find((e) => e.expiry === Number(expiry));
+    assert.equal(expEntryBefore?.quorum.reached, true, "maturity endpoint must report 2-of-3 quorum reached");
+    assert.equal(expEntryBefore?.series[0]?.desk_redemption_status, "ready");
+    assert.equal(expEntryBefore?.series[0]?.desk_short_held_sats, NCL_MIN_MINT_SATS.toString());
+
+    const redeemedCount = await runner.redeemMaturedShorts(Math.floor(Date.now() / 1000));
+    assert.equal(redeemedCount, 1, `expected runner.redeemMaturedShorts() to execute 1 redemption, got ${redeemedCount}`);
+    const recordedRedemptions = catalog.listRedemptions(sid);
+    assert.equal(recordedRedemptions.length, 1, "expected 1 ncl_redemptions row");
+    const rsTxid = recordedRedemptions[0]!.txid;
+    assert.equal(recordedRedemptions[0]!.burnedSats, NCL_MIN_MINT_SATS.toString());
+    assert.equal(recordedRedemptions[0]!.payoutSats, expectedShort.toString());
+
     await waitForSpendableVtxo(indexer, desk.pkScript, (v) => v.txid === rsTxid, "desk redeemed Short payout");
     const finalVault = await listIndexedCoins(indexer, bytesToHex(series.vaultPkScript));
     const floorRoundingRemainder = NCL_MIN_MINT_SATS - expectedLong - expectedShort;
@@ -716,8 +1011,35 @@ async function main() {
       assert.equal(finalVault.length, 1, "vault keeps 1 dust-topped remainder VTXO when floor-both-sides leaves 1 sat surplus");
       assert.equal(BigInt(finalVault[0]!.value), 330n);
     }
+
+    // 7c. Verify /v1/ncl/admin/maturity and /v1/ncl/admin/exposure reflect redeemed state with DESK_ADMIN_READ
+    const matAfter = await adminGet("/v1/ncl/admin/maturity");
+    assert.equal(matAfter.status, 200);
+    const matSeriesAfter = (matAfter.body.expiries as Array<{
+      expiry: number;
+      series: Array<{
+        series_id: string;
+        desk_redemption_status: string;
+        desk_short_held_sats: string;
+        desk_short_redeemed_sats: string;
+        desk_redemptions: Array<{ txid: string; payout_sats: string }>;
+      }>;
+    }>).find((e) => e.expiry === Number(expiry))?.series.find((s) => s.series_id === sid);
+    assert.equal(matSeriesAfter?.desk_redemption_status, "redeemed");
+    assert.equal(matSeriesAfter?.desk_short_held_sats, "0");
+    assert.equal(matSeriesAfter?.desk_short_redeemed_sats, NCL_MIN_MINT_SATS.toString());
+    assert.equal(matSeriesAfter?.desk_redemptions.length, 1);
+    assert.equal(matSeriesAfter?.desk_redemptions[0]?.txid, rsTxid);
+    assert.equal(matSeriesAfter?.desk_redemptions[0]?.payout_sats, expectedShort.toString());
+
+    const expAfter = await adminGet("/v1/ncl/admin/exposure?include_expired=1");
+    assert.equal(expAfter.status, 200);
+    const expSeriesAfter = (expAfter.body.series as Array<{ series_id: string; live_short_sats: string }>)
+      .find((s) => s.series_id === sid);
+    assert.equal(expSeriesAfter?.live_short_sats, "0");
+
     console.log(
-      `  [OK] LIVE redeemShort (Quorum B+C) paid ${expectedShort} sats -> txid=${rsTxid.slice(0, 12)}... (floor surplus=${floorRoundingRemainder} sat)`,
+      `  [OK] LIVE automated runner.redeemMaturedShorts() paid ${expectedShort} sats -> txid=${rsTxid.slice(0, 12)}... (floor surplus=${floorRoundingRemainder} sat; /admin/maturity & /admin/exposure verified)`,
     );
     console.log("\nALL LIVE LIFECYCLE GATES PASSED!");
   } finally {
@@ -734,6 +1056,8 @@ async function main() {
         console.error(`  [cleanup] sweep ${name} failed:`, err);
       }
     }
+    if (deskServer) await new Promise<void>((resolve) => deskServer!.close(() => resolve()));
+    catalog?.close();
     for (const o of oracles) await o.close().catch(() => {});
     await rm(rootDir, { recursive: true, force: true }).catch(() => {});
   }

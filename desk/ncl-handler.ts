@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 
 import {
   CLOSE_CUTOFF_S,
@@ -145,13 +145,64 @@ export type NclAdminSeriesUpkeep = {
 export type NclAdminAlert = {
   id: string;
   severity: "warning" | "critical";
-  kind: "urgent_expiry" | "oracle_equivocation" | "feed_stale" | "float_low" | "keeper_stale";
+  kind:
+    | "urgent_expiry"
+    | "oracle_equivocation"
+    | "quorum_missing"
+    | "redemption_failed"
+    | "float_shortfall"
+    | "quoting_blocked"
+    | "feed_stale"
+    | "float_low"
+    | "keeper_stale";
   seriesId: string | null;
   message: string;
   firstSeenAt: number;
   lastSeenAt: number;
   details: Record<string, unknown>;
 };
+
+export type NclQuotingBlockerInput = {
+  draining: boolean;
+  fundingRate: number | undefined;
+  oracleKeyMismatch: boolean;
+  spotDiaAgeS: number | null;
+  spotExchangeCents: bigint | null;
+  basisBps: number | null;
+  deribitSource: "deribit" | "override";
+  deribitSurfacePoints: number;
+  quotableSeriesCount: number;
+  freeBtcSats: bigint;
+  usdEnabled: boolean;
+  usdDecimals: number;
+  freeUsdUnits: bigint;
+};
+
+/**
+ * Pure computation of active NCL quoting blockers shared by `GET /v1/ncl/admin/status`
+ * and the desk housekeeping alert watcher.
+ */
+export function computeNclQuotingBlockers(input: NclQuotingBlockerInput): string[] {
+  const blockers: string[] = [];
+  if (input.draining) blockers.push("draining");
+  if (input.fundingRate == null || !Number.isFinite(input.fundingRate) || input.fundingRate <= 0) {
+    blockers.push("funding_rate_missing");
+  }
+  if (input.oracleKeyMismatch) blockers.push("oracle_key_mismatch");
+  if (input.spotDiaAgeS !== null && input.spotDiaAgeS > 90) blockers.push("oracle_stale");
+  if (input.spotExchangeCents == null) blockers.push("spot_unavailable");
+  if (input.basisBps !== null && input.basisBps > 100) blockers.push("price_basis");
+  if (input.deribitSource === "deribit" && input.deribitSurfacePoints === 0) {
+    blockers.push("deribit_unavailable");
+  }
+  if (input.quotableSeriesCount === 0) blockers.push("no_active_series");
+  const minBtcNeeded = DUST_SATS * 4n;
+  const minUsdNeeded = 10n ** BigInt(Math.max(2, input.usdDecimals) - 2) * 100n;
+  if (input.freeBtcSats < minBtcNeeded || (input.usdEnabled && input.freeUsdUnits < minUsdNeeded)) {
+    blockers.push("float_shortfall");
+  }
+  return blockers;
+}
 
 export type NclAdminStatusInput = {
   commit: string;
@@ -600,8 +651,16 @@ export function createNclApiHandler(ctx: NclDeskContext) {
     return { status, body: { error: reason } };
   }
 
+  // Ephemeral per-process salt so raw IP addresses are never written to SQLite while
+  // same-caller quote caps and replace_quote_id ownership checks remain consistent in-process.
+  const callerKeySalt = randomBytes(32);
+  function pseudonymizeCallerKey(raw: string): string {
+    return `ck:${createHmac("sha256", callerKeySalt).update(raw).digest("hex").slice(0, 16)}`;
+  }
+
   return async function handleNcl(req: DeskApiRequest): Promise<ApiResponse | null> {
-    const { method, pathname, searchParams, callerKey } = req;
+    const { method, pathname, searchParams, callerKey: rawCallerKey } = req;
+    const callerKey = pseudonymizeCallerKey(rawCallerKey);
     if (!pathname.startsWith("/v1/ncl")) return null;
 
     // 1. GET /v1/ncl/series — Standardized NCL series catalog + live indicative LTV & APR
@@ -1394,21 +1453,23 @@ export function createNclApiHandler(ctx: NclDeskContext) {
             )
           : null;
 
-      const blockers: string[] = [];
-      if (ctx.isDraining()) blockers.push("draining");
-      if (ctx.fundingRate == null || !Number.isFinite(ctx.fundingRate) || ctx.fundingRate <= 0) {
-        blockers.push("funding_rate_missing");
-      }
       const oracleInfo = ctx.getOracle();
-      if (oracleInfo.keyMismatch) blockers.push("oracle_key_mismatch");
-      if (snapshot.spotDiaAgeS !== null && snapshot.spotDiaAgeS > 90) blockers.push("oracle_stale");
-      if (snapshot.spotExchangeCents == null) blockers.push("spot_unavailable");
-      if (basisBps !== null && basisBps > 100) blockers.push("price_basis");
-      if (snapshot.deribit.source === "deribit" && snapshot.deribit.surfacePoints === 0) {
-        blockers.push("deribit_unavailable");
-      }
       const quotableSeries = ctx.catalog.listSeries({ activeOnly: true, acceptingOpensOnly: true, nowSec: now });
-      if (quotableSeries.length === 0) blockers.push("no_active_series");
+      const blockers = computeNclQuotingBlockers({
+        draining: ctx.isDraining(),
+        fundingRate: ctx.fundingRate,
+        oracleKeyMismatch: oracleInfo.keyMismatch,
+        spotDiaAgeS: snapshot.spotDiaAgeS,
+        spotExchangeCents: snapshot.spotExchangeCents,
+        basisBps,
+        deribitSource: snapshot.deribit.source,
+        deribitSurfacePoints: snapshot.deribit.surfacePoints,
+        quotableSeriesCount: quotableSeries.length,
+        freeBtcSats: freeBtc,
+        usdEnabled: Boolean(ctx.usdAssetId),
+        usdDecimals,
+        freeUsdUnits: freeUsd,
+      });
 
       const alerts: NclAdminAlert[] = [...snapshot.alerts];
       const keepers = [...keeperHeartbeats.values()]
@@ -1561,7 +1622,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (!body) return recordRefusal(now, 400, "json", { callerKey });
 
       const preview = body.preview === true;
-      if (!ctx.limiter.allow(callerKey, now * 1000)) {
+      if (!ctx.limiter.allow(rawCallerKey, now * 1000)) {
         return recordRefusal(now, 429, "rate limit", { callerKey });
       }
 
@@ -1870,7 +1931,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (!body) return recordRefusal(now, 400, "json", { callerKey });
 
       const preview = body.preview === true;
-      if (!ctx.limiter.allow(callerKey, now * 1000)) {
+      if (!ctx.limiter.allow(rawCallerKey, now * 1000)) {
         return recordRefusal(now, 429, "rate limit", { callerKey });
       }
 

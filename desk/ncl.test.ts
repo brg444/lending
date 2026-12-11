@@ -36,7 +36,7 @@ import {
   parseConsoleOrigins,
 } from "../scripts/console-proxy.mjs";
 import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
-import { createNclApiHandler, type NclDeskContext } from "./ncl-handler.ts";
+import { computeNclQuotingBlockers, createNclApiHandler, type NclDeskContext } from "./ncl-handler.ts";
 import {
   priceNclSeriesIndicative,
   quoteNclExit,
@@ -1137,10 +1137,19 @@ test("NCL admin auth split, console proxy CORS policy, and accepting_opens pause
   assert.equal(isNclAdminPath("/api/v1/ncl/series"), false);
   assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/series"), true);
   assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/series", { allowProxySeriesRegister: true }), false);
+  // Console V1 defaults to read-only over the public proxy; write routes stay loopback-only unless explicitly enabled
+  assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/drain"), true);
+  assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/series/abcdef0123456789/state"), true);
+  assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/maturity/abcdef0123456789/redeem"), true);
+  assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/keeper/heartbeat"), false);
+  assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/drain", { allowProxyWrites: true }), false);
 
   const matchedCors = adminCorsHeaders("https://console.arkade.sh", allowed);
   assert.equal(matchedCors["access-control-allow-origin"], "https://console.arkade.sh");
+  assert.equal(matchedCors["access-control-allow-methods"], "GET, OPTIONS");
   assert.match(matchedCors["access-control-allow-headers"] ?? "", /authorization/i);
+  const writableCors = adminCorsHeaders("https://console.arkade.sh", allowed, { allowWrites: true });
+  assert.equal(writableCors["access-control-allow-methods"], "GET, POST, OPTIONS");
   const unmatchedCors = adminCorsHeaders("https://evil.example", allowed);
   assert.equal(unmatchedCors["access-control-allow-origin"], undefined);
 
@@ -2085,6 +2094,262 @@ test("NCL admin status, runner renewal failure telemetry, keeper heartbeat, and 
   } finally {
     catalog.close();
     webhookSrv.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("NCL pseudonymizes caller IPs in SQLite and enforces redemption backoff + operational alerts", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ncl-alerts-privacy-"));
+  const catalog = await openNclCatalog(dir);
+  try {
+    let nowSec = 1_800_000_000;
+    const expiry = BigInt(nowSec + 90 * 86_400);
+    const genVault = bindNclGenesisVault({
+      publisherPk: PUBLISHER_PK,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+    });
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "desk:privacy",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      fundingRate: 0.05,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.65,
+      minTenorS: 3600,
+      limiter: new RfqLimiter({ maxPerClient: 60, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => false,
+      getOracle: () => ({
+        pubkey: bytesToHex(ORACLE_A),
+        keyMismatch: false,
+        spot: { price: 9_000_000_000_000n, cents: 9_000_000n, time: nowSec },
+      }),
+      fetchSpot: async () => ({ cents: 9_000_000n, sources: ["test"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => 5_000_000n,
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+    });
+
+    const reg = await handler(makeReq("POST", "/v1/ncl/admin/series", {
+      adminRole: "write",
+      body: {
+        strike1: "5000000",
+        strike2: "0",
+        expiry: Number(expiry),
+        genesis_txid: "61".repeat(32),
+        placeholder_burn_txid: "62".repeat(32),
+        bind_txids: ["63".repeat(32)],
+        genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+        oracle_pk: bytesToHex(ORACLE_A),
+        oracle_b: bytesToHex(ORACLE_B),
+        oracle_c: bytesToHex(ORACLE_C),
+        backup_pk_a: bytesToHex(BACKUP_A),
+        backup_pk_b: bytesToHex(BACKUP_B),
+        emergency_delay: Number(NCL_MIN_EMERGENCY_DELAY_S),
+      },
+    }));
+    assert.equal(reg?.status, 201);
+    const sid = (reg!.body as { series_id: string }).series_id;
+
+    // 1. Raw IP is NEVER written to ncl_quote_events or ncl_open_quotes, while replace_quote_id still matches same caller
+    const rawIp = "ip:203.0.113.99";
+    const firm1 = await handler(makeReq("POST", "/v1/ncl/quote", {
+      callerKey: rawIp,
+      body: {
+        series_id: sid,
+        loan_amount_cents: "10000",
+        payout_rail: "btc",
+        user_pk: bytesToHex(USER_PK),
+        user_payout_key: bytesToHex(USER_PK),
+      },
+    }));
+    assert.equal(firm1?.status, 200);
+    const q1Id = (firm1!.body as { quote_id: string }).quote_id;
+
+    const firm2 = await handler(makeReq("POST", "/v1/ncl/quote", {
+      callerKey: rawIp,
+      body: {
+        series_id: sid,
+        loan_amount_cents: "10000",
+        payout_rail: "btc",
+        user_pk: bytesToHex(USER_PK),
+        user_payout_key: bytesToHex(USER_PK),
+        replace_quote_id: q1Id,
+      },
+    }));
+    assert.equal(firm2?.status, 200);
+    assert.equal(catalog.getOpenQuote(q1Id)?.status, "expired");
+    const q2Id = (firm2!.body as { quote_id: string }).quote_id;
+    const storedOpen = catalog.getOpenQuote(q2Id)!;
+    assert.match(storedOpen.callerKey, /^ck:[0-9a-f]{16}$/);
+    assert.equal(storedOpen.callerKey.includes("203.0.113.99"), false);
+    catalog.flushQuoteEvents();
+    const events = catalog.listQuoteEvents({ sinceSec: 0, limit: 20 }).events;
+    assert.ok(events.length >= 2);
+    assert.ok(events.every((e) => !String(e.callerKey ?? "").includes("203.0.113.99")));
+
+    // 2. Runner backoff & operational alerts: float_shortfall, quorum_missing, redemption_failed, and force bypass
+    const series = catalog.getSeries(sid)!;
+    const alerts: Array<{ kind: string; id: string }> = [];
+    let quorumCalls = 0;
+    let quorumAvailable = false;
+    let redeemSubmitCalls = 0;
+    const shortCoin: NclIndexedCoin = {
+      txid: "64".repeat(32),
+      vout: 0,
+      value: 330,
+      outpointKey: `${"64".repeat(32)}:0`,
+      prevTx: fakePrevTx(DESK_VTXO.pkScript, 330n),
+      assets: [{ assetId: series.shortAssetId, amount: 25_000n }],
+    };
+    const vaultCoin: NclIndexedCoin = {
+      txid: "65".repeat(32),
+      vout: 0,
+      value: 25_000,
+      outpointKey: `${"65".repeat(32)}:0`,
+      prevTx: fakePrevTx(hexToBytes(series.vaultPkScriptHex), 25_000n),
+      assets: [],
+    };
+    const laneCoin: NclIndexedCoin = {
+      txid: "66".repeat(32),
+      vout: 0,
+      value: 330,
+      outpointKey: `${"66".repeat(32)}:0`,
+      prevTx: fakePrevTx(hexToBytes(series.mintPkScriptHex), 330n),
+      assets: [{ assetId: series.controlAssetId, amount: 1n }],
+    };
+    const intentCoin: NclIndexedCoin = {
+      txid: "67".repeat(32),
+      vout: 0,
+      value: Number(storedOpen.btcNotionalSats),
+      outpointKey: `${"67".repeat(32)}:0`,
+      prevTx: fakePrevTx(hexToBytes(storedOpen.intentPkScript), BigInt(storedOpen.btcNotionalSats)),
+      assets: [],
+    };
+    const runner = new NclDeskRunner({
+      catalog,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+      deskPkScript: DESK_VTXO.pkScript,
+      cosignerPubkeyHex: bytesToHex(compressedPub(99)),
+      checkpoint: CHECKPOINT,
+      skipRunwayCheck: true,
+      quorumAlertDelayS: 120,
+      redeemFailAlertThreshold: 3,
+      onOperationalAlert: (a) => alerts.push({ kind: a.kind, id: a.id }),
+      listScriptCoins: async (sc) => {
+        if (sc === storedOpen.intentPkScript) return [intentCoin];
+        if (sc === series.mintPkScriptHex) return [laneCoin];
+        if (sc === series.vaultPkScriptHex) return [vaultCoin];
+        return [];
+      },
+      listDeskCoins: async () => [shortCoin], // 0 pure BTC -> triggers float_shortfall on funded open quote!
+      toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode() }),
+      submitCovenantTx: async () => {
+        redeemSubmitCalls += 1;
+        throw new Error("arkd unavailable");
+      },
+      submitReboardIntent: async () => undefined,
+      fetchQuorumFixing: async () => {
+        quorumCalls += 1;
+        if (!quorumAvailable) return null;
+        return {
+          fixing: {
+            expiry: Number(expiry),
+            price: 90_000n * 10n ** 18n,
+            cents: 9_000_000n,
+            time: Number(expiry) + 5,
+            nonce: 1n,
+            intentExpiry: Number(expiry) + 3600,
+            sig: new Uint8Array(64).fill(7),
+            oracleSig: new Uint8Array(64).fill(8),
+            oraclePk: ORACLE_A,
+            oraclePkHex: bytesToHex(ORACLE_A),
+          },
+          oracleIdx1: 0,
+          oracleSig1: new Uint8Array(64).fill(8),
+          oracleIdx2: 1,
+          oracleSig2: new Uint8Array(64).fill(9),
+        };
+      },
+    });
+
+    // Funded open quote with 0 BTC float triggers critical float_shortfall alert
+    await runner.fillFundedOpenQuotes(nowSec);
+    assert.ok(alerts.some((a) => a.kind === "float_shortfall"));
+    assert.ok(runner.getUpkeepTelemetry().activeOperationalAlerts.has(`float_shortfall:open:${q2Id}`));
+
+    // Advance past expiry + FIX_EXPIRY_LAG + 120s with no quorum -> backoff stops 10s retry storm & raises quorum_missing
+    const matureAt = Number(expiry) + 200;
+    const miss1 = await runner.redeemSeriesShorts(series, matureAt);
+    assert.equal(miss1.error, "2-of-3 oracle quorum unavailable");
+    assert.equal(quorumCalls, 1);
+    assert.ok(alerts.some((a) => a.kind === "quorum_missing"));
+    // Within 30s backoff, automated call does NOT hammer oracles again
+    await runner.redeemSeriesShorts(series, matureAt + 10);
+    assert.equal(quorumCalls, 1);
+
+    // Quorum forms, but arkd rejects redemption 3 times -> backoff respected, force bypasses backoff, 3rd failure raises redemption_failed
+    quorumAvailable = true;
+    await runner.redeemSeriesShorts(series, matureAt + 35); // attempt 1 (quorum cleared, submit fails -> failureCount=2 from prev)
+    assert.equal(redeemSubmitCalls, 1);
+    // Automated call 10s later is skipped by backoff
+    await runner.redeemSeriesShorts(series, matureAt + 45);
+    assert.equal(redeemSubmitCalls, 1);
+    // Manual force retry bypasses backoff and hits failureCount=3 -> triggers redemption_failed alert!
+    const forced = await runner.redeemSeriesShorts(series, matureAt + 45, { force: true });
+    assert.equal(forced.error, "arkd unavailable");
+    assert.equal(redeemSubmitCalls, 2);
+    assert.ok(alerts.some((a) => a.kind === "redemption_failed"));
+    assert.equal(runner.getUpkeepTelemetry().activeOperationalAlerts.has(`quorum_missing:${sid}`), false);
+    assert.equal(runner.getUpkeepTelemetry().activeOperationalAlerts.has(`redemption_failed:${sid}`), true);
+
+    // 3. computeNclQuotingBlockers catches float_shortfall on both BTC and Rail B USD
+    const btcEmptyBlockers = computeNclQuotingBlockers({
+      draining: false,
+      fundingRate: 0.03,
+      oracleKeyMismatch: false,
+      spotDiaAgeS: 10,
+      spotExchangeCents: 9_000_000n,
+      basisBps: 5,
+      deribitSource: "override",
+      deribitSurfacePoints: 0,
+      quotableSeriesCount: 1,
+      freeBtcSats: 0n,
+      usdEnabled: false,
+      usdDecimals: 2,
+      freeUsdUnits: 0n,
+    });
+    assert.deepEqual(btcEmptyBlockers, ["float_shortfall"]);
+    const usdEmptyBlockers = computeNclQuotingBlockers({
+      draining: false,
+      fundingRate: 0.03,
+      oracleKeyMismatch: false,
+      spotDiaAgeS: 10,
+      spotExchangeCents: 9_000_000n,
+      basisBps: 5,
+      deribitSource: "override",
+      deribitSurfacePoints: 0,
+      quotableSeriesCount: 1,
+      freeBtcSats: 100_000n,
+      usdEnabled: true,
+      usdDecimals: 2,
+      freeUsdUnits: 50n, // $0.50 < $1.00 floor
+    });
+    assert.deepEqual(usdEmptyBlockers, ["float_shortfall"]);
+  } finally {
+    catalog.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

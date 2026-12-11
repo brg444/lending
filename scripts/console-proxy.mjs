@@ -6,6 +6,9 @@
  * - Public `/api/v1/*` routes NEVER forward `Authorization` and keep wildcard CORS with `content-type` only.
  * - `/api/v1/ncl/admin/*` fails closed when `CONSOLE_ORIGINS` is unset (`Authorization` is stripped).
  * - On Bitcoin mainnet, only `https://` origins are permitted in `CONSOLE_ORIGINS`.
+ * - Console V1 is read-only over the public proxy by default: `POST /api/v1/ncl/admin/*` write mutations
+ *   stay loopback-only unless `CONSOLE_ALLOW_WRITES=1` (except `POST /api/v1/ncl/admin/keeper/heartbeat`,
+ *   which authenticates with the dedicated `KEEPER_TOKEN`).
  * - `POST /api/v1/ncl/admin/series` stays loopback-only unless `ALLOW_PROXY_SERIES_REGISTER=1`.
  */
 
@@ -52,21 +55,28 @@ export function isNclAdminPath(pathname) {
   return pathname === "/api/v1/ncl/admin" || pathname.startsWith("/api/v1/ncl/admin/");
 }
 
-export function isLoopbackOnlyAdminPath(method, pathname, { allowProxySeriesRegister = false } = {}) {
-  return !allowProxySeriesRegister && method === "POST" && pathname === "/api/v1/ncl/admin/series";
+export function isLoopbackOnlyAdminPath(
+  method,
+  pathname,
+  { allowProxySeriesRegister = false, allowProxyWrites = false } = {},
+) {
+  if (method !== "POST" || !isNclAdminPath(pathname)) return false;
+  if (pathname === "/api/v1/ncl/admin/keeper/heartbeat") return false;
+  if (pathname === "/api/v1/ncl/admin/series") return !allowProxySeriesRegister;
+  return !allowProxyWrites;
 }
 
 /**
  * Build CORS headers for `/api/v1/ncl/admin/*` strictly matching `reqOrigin` against `allowedOrigins`.
  * Returns an empty object (with `vary: "Origin"`) when no allowed origin matches, so browsers reject cross-origin reads.
  */
-export function adminCorsHeaders(reqOrigin, allowedOrigins) {
+export function adminCorsHeaders(reqOrigin, allowedOrigins, { allowWrites = false } = {}) {
   const origin = typeof reqOrigin === "string" ? reqOrigin.trim() : "";
   if (origin && allowedOrigins.has(origin)) {
     return {
       "access-control-allow-origin": origin,
       vary: "Origin",
-      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-methods": allowWrites ? "GET, POST, OPTIONS" : "GET, OPTIONS",
       "access-control-allow-headers": "authorization, content-type",
       "access-control-max-age": "600",
     };

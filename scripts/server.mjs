@@ -62,6 +62,8 @@ const adminGetHits = new Map();
 const adminPostHits = new Map();
 const adminAuthFailHits = new Map();
 const CONSOLE_ORIGINS = parseConsoleOrigins(process.env.CONSOLE_ORIGINS, { isMainnet });
+const CONSOLE_ALLOW_WRITES =
+  process.env.CONSOLE_ALLOW_WRITES === "1" || process.env.CONSOLE_ALLOW_WRITES?.trim().toLowerCase() === "true";
 const ALLOW_PROXY_SERIES_REGISTER =
   process.env.ALLOW_PROXY_SERIES_REGISTER === "1" || process.env.ALLOW_PROXY_SERIES_REGISTER?.trim().toLowerCase() === "true";
 const TRUST_PROXY_HOPS = Math.max(0, Number.isFinite(Number(process.env.TRUST_PROXY_HOPS)) ? Math.floor(Number(process.env.TRUST_PROXY_HOPS)) : 1);
@@ -359,7 +361,7 @@ function startPublicServer() {
 
     if (req.method === "OPTIONS") {
       const cors = isNclAdminPath(url.pathname)
-        ? adminCorsHeaders(req.headers.origin, CONSOLE_ORIGINS)
+        ? adminCorsHeaders(req.headers.origin, CONSOLE_ORIGINS, { allowWrites: CONSOLE_ALLOW_WRITES })
         : API_CORS_HEADERS;
       res.writeHead(204, { ...SECURITY_HEADERS, ...cors, "cache-control": "no-store" });
       res.end();
@@ -395,14 +397,19 @@ function startPublicServer() {
     if (!oracleOnly && url.pathname.startsWith("/api/v1/")) {
       const isAdminPath = isNclAdminPath(url.pathname);
       const corsHeaders = isAdminPath
-        ? adminCorsHeaders(req.headers.origin, CONSOLE_ORIGINS)
+        ? adminCorsHeaders(req.headers.origin, CONSOLE_ORIGINS, { allowWrites: CONSOLE_ALLOW_WRITES })
         : API_CORS_HEADERS;
       if (req.method !== "GET" && req.method !== "POST") {
         sendJson(res, 405, { error: "method not allowed" }, { ...corsHeaders, allow: "GET, POST, OPTIONS" });
         return;
       }
-      if (isLoopbackOnlyAdminPath(req.method, url.pathname, { allowProxySeriesRegister: ALLOW_PROXY_SERIES_REGISTER })) {
-        sendJson(res, 403, { error: "series registration is loopback-only" }, corsHeaders);
+      if (
+        isLoopbackOnlyAdminPath(req.method, url.pathname, {
+          allowProxySeriesRegister: ALLOW_PROXY_SERIES_REGISTER,
+          allowProxyWrites: CONSOLE_ALLOW_WRITES,
+        })
+      ) {
+        sendJson(res, 403, { error: "admin write endpoint is loopback-only" }, corsHeaders);
         return;
       }
       const ip = clientIp(req);

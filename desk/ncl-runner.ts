@@ -36,6 +36,8 @@ import { bindRegisteredSeries } from "./ncl-handler.ts";
 export const NCL_DEFAULT_RENEWAL_WINDOW_S = 3 * 86_400; // 3 days (zero-fee on mainnet <= 2,505,216s and Mutinynet <= 518,656s)
 export const NCL_DEFAULT_REBOARD_BATCH_SIZE = 4;
 export const NCL_DEFAULT_URGENT_EXPIRY_ALERT_S = 6 * 3_600; // 6 hours
+export const NCL_DEFAULT_QUORUM_ALERT_DELAY_S = 120; // 2 minutes past fixing-window close
+export const NCL_DEFAULT_REDEEM_FAIL_ALERT_THRESHOLD = 3;
 
 export type NclIndexedCoin = AssetCoin & {
   outpointKey: string;
@@ -49,6 +51,24 @@ export type NclUrgentExpiryAlert = {
   valueSats: string;
   expiresAt: number;
   secondsRemaining: number;
+};
+
+export type NclRunnerOperationalAlert = {
+  id: string;
+  severity: "warning" | "critical";
+  kind: "quorum_missing" | "redemption_failed" | "float_shortfall";
+  seriesId: string | null;
+  message: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  details: Record<string, unknown>;
+};
+
+export type NclRedemptionTelemetry = {
+  failureCount: number;
+  lastError: string | null;
+  nextRetryAt: number | null;
+  quorumMissingSince: number | null;
 };
 
 export type NclRunnerDeps = {
@@ -66,7 +86,12 @@ export type NclRunnerDeps = {
   maxReboardBatchSize?: number;
   /** Seconds before expiry to emit an urgent alert if a vault VTXO or active lane is still unrenewed (default 6h). */
   urgentExpiryAlertS?: number;
+  /** Seconds after fixing-window close before alerting that a 2-of-3 quorum still has not formed (default 120s). */
+  quorumAlertDelayS?: number;
+  /** Consecutive maturity redemption failures before emitting a critical alert (default 3). */
+  redeemFailAlertThreshold?: number;
   onUrgentExpiryAlert?: (alert: NclUrgentExpiryAlert) => void;
+  onOperationalAlert?: (alert: NclRunnerOperationalAlert) => void;
   now?: () => number;
   /** List spendable VTXOs at a P2TR `pkScriptHex` (with `assets`, `expiresAt`, and optional `prevTx`). */
   listScriptCoins: (pkScriptHex: string) => Promise<NclIndexedCoin[]>;
@@ -117,7 +142,9 @@ export type NclUpkeepTelemetry = {
   leasedLaneOutpoints: Set<string>;
   fundedWaitingBySeries: Map<string, number>;
   coinTelemetry: Map<string, NclRenewalCoinTelemetry>;
+  redemptionTelemetry: Map<string, NclRedemptionTelemetry>;
   activeUrgentAlerts: Map<string, { alert: NclUrgentExpiryAlert; firstSeenAt: number; lastSeenAt: number }>;
+  activeOperationalAlerts: Map<string, NclRunnerOperationalAlert>;
 };
 
 function coinAssetAmount(coin: AssetCoin, assetId: string): bigint {
@@ -199,8 +226,10 @@ export class NclDeskRunner {
   private readonly boundCache = new Map<string, BoundNclSeries>();
   private readonly reboardCooldown = new Map<string, number>();
   private readonly renewalTelemetry = new Map<string, NclRenewalCoinTelemetry>();
+  private readonly redemptionTelemetry = new Map<string, NclRedemptionTelemetry>();
   private readonly fundedWaitingBySeries = new Map<string, number>();
   private readonly activeUrgentAlerts = new Map<string, { alert: NclUrgentExpiryAlert; firstSeenAt: number; lastSeenAt: number }>();
+  private readonly activeOperationalAlerts = new Map<string, NclRunnerOperationalAlert>();
   private readonly fundedLogged = new Set<string>();
   private readonly failedReasonByQuote = new Map<string, string>();
   private running = false;
@@ -227,7 +256,45 @@ export class NclDeskRunner {
     return cached;
   }
 
-  /** Snapshot of live renewal telemetry, lane leases, waiting funded intents, and active urgent alerts. */
+  private raiseOperationalAlert(
+    alert: Omit<NclRunnerOperationalAlert, "firstSeenAt" | "lastSeenAt">,
+    now: number,
+  ): void {
+    const prev = this.activeOperationalAlerts.get(alert.id);
+    const full: NclRunnerOperationalAlert = {
+      ...alert,
+      firstSeenAt: prev?.firstSeenAt ?? now,
+      lastSeenAt: now,
+    };
+    this.activeOperationalAlerts.set(alert.id, full);
+    console.error(`NCL OPERATIONAL ALERT [${full.kind}] ${full.message}`);
+    this.deps.onOperationalAlert?.(full);
+  }
+
+  private clearOperationalAlert(id: string): void {
+    this.activeOperationalAlerts.delete(id);
+  }
+
+  private pruneExpiredFloatAlerts(now: number): void {
+    for (const [id, alert] of this.activeOperationalAlerts) {
+      if (alert.kind !== "float_shortfall") continue;
+      if (id.startsWith("float_shortfall:open:")) {
+        const quoteId = id.slice("float_shortfall:open:".length);
+        const row = this.deps.catalog.getOpenQuote(quoteId);
+        if (!row || row.status !== "open" || row.deadline <= now) {
+          this.activeOperationalAlerts.delete(id);
+        }
+      } else if (id.startsWith("float_shortfall:exit:")) {
+        const quoteId = id.slice("float_shortfall:exit:".length);
+        const row = this.deps.catalog.getExitQuote(quoteId);
+        if (!row || row.status !== "open" || row.deadline <= now) {
+          this.activeOperationalAlerts.delete(id);
+        }
+      }
+    }
+  }
+
+  /** Snapshot of live renewal telemetry, lane leases, waiting funded intents, and active alerts. */
   getUpkeepTelemetry(nowMs = Date.now()): NclUpkeepTelemetry {
     return {
       renewalWindowS: this.deps.renewalWindowS ?? NCL_DEFAULT_RENEWAL_WINDOW_S,
@@ -235,7 +302,9 @@ export class NclDeskRunner {
       leasedLaneOutpoints: this.lanePool.leasedKeys(nowMs),
       fundedWaitingBySeries: new Map(this.fundedWaitingBySeries),
       coinTelemetry: new Map(this.renewalTelemetry),
+      redemptionTelemetry: new Map(this.redemptionTelemetry),
       activeUrgentAlerts: new Map(this.activeUrgentAlerts),
+      activeOperationalAlerts: new Map(this.activeOperationalAlerts),
     };
   }
 
@@ -257,6 +326,7 @@ export class NclDeskRunner {
     try {
       const now = this.nowSec();
       const { openExpired, exitExpired } = this.deps.catalog.expireStaleQuotes(now);
+      this.pruneExpiredFloatAlerts(now);
       const openFilled = await this.fillFundedOpenQuotes(now);
       const exitFilled = await this.fillFundedExitQuotes(now);
       const burnedSeries = await this.rebalancePairedTokens();
@@ -398,6 +468,17 @@ export class NclDeskRunner {
         const selected = selectPureBtcCoins(eligibleDeskCoins, neededSats, spentDeskCoins);
         if (!selected) {
           recordOpenFailure("desk btc float short");
+          this.raiseOperationalAlert(
+            {
+              id: `float_shortfall:open:${quote.quoteId}`,
+              severity: "critical",
+              kind: "float_shortfall",
+              seriesId: series.seriesId,
+              message: `Funded open quote ${quote.quoteId.slice(0, 12)} on ${series.symbol} blocked: Bitcoin float short (need ${neededSats} sats)`,
+              details: { quoteId: quote.quoteId, symbol: series.symbol, rail: "btc", neededSats: neededSats.toString() },
+            },
+            now,
+          );
           return false;
         }
         for (const c of selected.coins) {
@@ -411,6 +492,17 @@ export class NclDeskRunner {
         const assetSel = selectAssetCoins(deskCoins, quote.payoutAssetId!, payoutAmount, spentDeskCoins);
         if (!assetSel) {
           recordOpenFailure("desk usd float short");
+          this.raiseOperationalAlert(
+            {
+              id: `float_shortfall:open:${quote.quoteId}`,
+              severity: "critical",
+              kind: "float_shortfall",
+              seriesId: series.seriesId,
+              message: `Funded open quote ${quote.quoteId.slice(0, 12)} on ${series.symbol} blocked: USD float short (need ${payoutAmount} units)`,
+              details: { quoteId: quote.quoteId, symbol: series.symbol, rail: "usd", neededUnits: payoutAmount.toString() },
+            },
+            now,
+          );
           return false;
         }
         const assetChange = assetSel.totalUnits - payoutAmount;
@@ -425,7 +517,21 @@ export class NclDeskRunner {
             ? neededSats - totalSatsIn
             : DUST_SATS - (totalSatsIn - neededSats);
           const btcSel = selectPureBtcCoins(deskCoins, shortfall, assetExclude);
-          if (!btcSel) return false;
+          if (!btcSel) {
+            recordOpenFailure("desk btc float short");
+            this.raiseOperationalAlert(
+              {
+                id: `float_shortfall:open:${quote.quoteId}`,
+                severity: "critical",
+                kind: "float_shortfall",
+                seriesId: series.seriesId,
+                message: `Funded USD open quote ${quote.quoteId.slice(0, 12)} on ${series.symbol} blocked: Bitcoin carrier float short (need ${shortfall} sats)`,
+                details: { quoteId: quote.quoteId, symbol: series.symbol, rail: "usd", neededCarrierSats: shortfall.toString() },
+              },
+              now,
+            );
+            return false;
+          }
           btcExtraCoins.push(...btcSel.coins);
           totalSatsIn += btcSel.total;
         }
@@ -485,6 +591,7 @@ export class NclDeskRunner {
       });
       this.fundedLogged.delete(quote.quoteId);
       this.failedReasonByQuote.delete(quote.quoteId);
+      this.clearOperationalAlert(`float_shortfall:open:${quote.quoteId}`);
       this.log(`ncl open filled quote=${quote.quoteId.slice(0, 12)} series=${series.symbol} txid=${txid}`);
       succeeded = true;
       return true;
@@ -577,6 +684,17 @@ export class NclDeskRunner {
     const selected = selectPureBtcCoins(deskCoins, neededSats, spentDeskCoins);
     if (!selected) {
       recordExitFailure("desk btc float short");
+      this.raiseOperationalAlert(
+        {
+          id: `float_shortfall:exit:${quote.quoteId}`,
+          severity: "critical",
+          kind: "float_shortfall",
+          seriesId: series.seriesId,
+          message: `Funded exit quote ${quote.quoteId.slice(0, 12)} on ${series.symbol} blocked: Bitcoin float short (need ${neededSats} sats)`,
+          details: { quoteId: quote.quoteId, symbol: series.symbol, mode: quote.mode, neededSats: neededSats.toString() },
+        },
+        now,
+      );
       return false;
     }
 
@@ -625,6 +743,7 @@ export class NclDeskRunner {
       });
       this.fundedLogged.delete(quote.quoteId);
       this.failedReasonByQuote.delete(quote.quoteId);
+      this.clearOperationalAlert(`float_shortfall:exit:${quote.quoteId}`);
       this.log(`ncl exit filled quote=${quote.quoteId.slice(0, 12)} mode=${quote.mode} txid=${txid}`);
       return true;
     } catch (err) {
@@ -742,14 +861,83 @@ export class NclDeskRunner {
   /**
    * Redeem the desk's Short tokens on one matured series via 2-of-3 oracle quorum `NclVaultV1.redeemShort()`.
    * Consolidates fragmented pure-BTC vault VTXOs via permissionless 2-to-1 `NclVaultV1.merge()` when needed.
+   *
+   * Applies linear capped backoff (30s..300s) and operational alerts (`quorum_missing`, `redemption_failed`)
+   * on repeated failures; pass `{ force: true }` for manual admin retries to bypass backoff.
    */
-  async redeemSeriesShorts(series: NclRegisteredSeries, now = this.nowSec()): Promise<NclSeriesRedeemResult> {
+  async redeemSeriesShorts(
+    series: NclRegisteredSeries,
+    now = this.nowSec(),
+    opts?: { force?: boolean },
+  ): Promise<NclSeriesRedeemResult> {
     if (now < Number(series.expiry) + Number(FIX_EXPIRY_LAG)) {
       return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "series not matured" };
     }
     if (!this.deps.fetchQuorumFixing) {
       return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "quorum fixing fetcher not configured" };
     }
+    if (!opts?.force) {
+      const prev = this.redemptionTelemetry.get(series.seriesId);
+      if (prev?.nextRetryAt != null && prev.nextRetryAt > now) {
+        return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n };
+      }
+    }
+
+    const recordRedeemFailure = (errMsg: string, kind: "quorum" | "redeem"): void => {
+      const prev = this.redemptionTelemetry.get(series.seriesId);
+      const failureCount = (prev?.failureCount ?? 0) + 1;
+      const backoffS = Math.min(300, 30 * failureCount);
+      const quorumMissingSince = kind === "quorum" ? (prev?.quorumMissingSince ?? now) : null;
+      this.redemptionTelemetry.set(series.seriesId, {
+        failureCount,
+        lastError: errMsg,
+        nextRetryAt: now + backoffS,
+        quorumMissingSince,
+      });
+      if (kind === "quorum") {
+        const delayS = Math.max(0, Math.floor(this.deps.quorumAlertDelayS ?? NCL_DEFAULT_QUORUM_ALERT_DELAY_S));
+        if (now >= Number(series.expiry) + Number(FIX_EXPIRY_LAG) + delayS) {
+          this.raiseOperationalAlert(
+            {
+              id: `quorum_missing:${series.seriesId}`,
+              severity: "critical",
+              kind: "quorum_missing",
+              seriesId: series.seriesId,
+              message: `2-of-3 oracle quorum missing for matured series ${series.symbol} (${now - Number(series.expiry)}s past expiry)`,
+              details: {
+                seriesId: series.seriesId,
+                symbol: series.symbol,
+                expiry: Number(series.expiry),
+                failureCount,
+                nextRetryAt: now + backoffS,
+              },
+            },
+            now,
+          );
+        }
+      } else {
+        const threshold = Math.max(1, Math.floor(this.deps.redeemFailAlertThreshold ?? NCL_DEFAULT_REDEEM_FAIL_ALERT_THRESHOLD));
+        if (failureCount >= threshold) {
+          this.raiseOperationalAlert(
+            {
+              id: `redemption_failed:${series.seriesId}`,
+              severity: "critical",
+              kind: "redemption_failed",
+              seriesId: series.seriesId,
+              message: `Maturity Short redemption failed ${failureCount} times on ${series.symbol}: ${errMsg}`,
+              details: {
+                seriesId: series.seriesId,
+                symbol: series.symbol,
+                failureCount,
+                lastError: errMsg,
+                nextRetryAt: now + backoffS,
+              },
+            },
+            now,
+          );
+        }
+      }
+    };
 
     const deskCoins = await this.deps.listDeskCoins();
     const shortCoins = deskCoins
@@ -761,13 +949,18 @@ export class NclDeskRunner {
       )
       .sort((a, b) => (b.assets![0]!.amount > a.assets![0]!.amount ? 1 : -1));
     if (shortCoins.length === 0) {
+      this.redemptionTelemetry.delete(series.seriesId);
+      this.clearOperationalAlert(`quorum_missing:${series.seriesId}`);
+      this.clearOperationalAlert(`redemption_failed:${series.seriesId}`);
       return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n };
     }
 
     const quorum = await this.deps.fetchQuorumFixing(series).catch(() => null);
     if (!quorum) {
+      recordRedeemFailure("2-of-3 oracle quorum unavailable", "quorum");
       return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "2-of-3 oracle quorum unavailable" };
     }
+    this.clearOperationalAlert(`quorum_missing:${series.seriesId}`);
 
     const bound = this.boundSeries(series);
     const loadVaultCoins = async () =>
@@ -777,6 +970,7 @@ export class NclDeskRunner {
 
     let vaultCoins = await loadVaultCoins();
     if (vaultCoins.length === 0) {
+      recordRedeemFailure("no spendable vault coins", "redeem");
       return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "no spendable vault coins" };
     }
 
@@ -883,6 +1077,13 @@ export class NclDeskRunner {
         lastError = err instanceof Error ? err.message : String(err);
         this.log(`ncl short redeem failed series=${series.symbol}: ${lastError}`);
       }
+    }
+
+    if (txids.length > 0) {
+      this.redemptionTelemetry.delete(series.seriesId);
+      this.clearOperationalAlert(`redemption_failed:${series.seriesId}`);
+    } else if (lastError) {
+      recordRedeemFailure(lastError, "redeem");
     }
 
     return {
