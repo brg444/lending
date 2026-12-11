@@ -24,7 +24,14 @@ import {
   rankNclUsdRepayQuotes,
 } from "../protocol/ncl-series.ts";
 import { NCL_CARRIER_SATS } from "../protocol/ncl-tx.ts";
-import { createDeskApiHandler, type DeskApiRequest } from "./api.ts";
+import { createDeskApiHandler, type AdminRole, type DeskApiRequest } from "./api.ts";
+import {
+  adminCorsHeaders,
+  forwardAdminAuthHeader,
+  isLoopbackOnlyAdminPath,
+  isNclAdminPath,
+  parseConsoleOrigins,
+} from "../scripts/console-proxy.mjs";
 import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
 import { createNclApiHandler, type NclDeskContext } from "./ncl-handler.ts";
 import {
@@ -90,7 +97,7 @@ function fakePrevTx(pkScript: Uint8Array, amount: bigint): Uint8Array {
 function makeReq(
   method: string,
   fullUrl: string,
-  opts?: { body?: unknown; callerKey?: string; isAdmin?: boolean },
+  opts?: { body?: unknown; callerKey?: string; isAdmin?: boolean; adminRole?: AdminRole },
 ): DeskApiRequest {
   const u = new URL(fullUrl, "http://desk");
   return {
@@ -98,7 +105,8 @@ function makeReq(
     pathname: u.pathname,
     searchParams: u.searchParams,
     callerKey: opts?.callerKey ?? "caller-1",
-    isAdmin: opts?.isAdmin ?? false,
+    isAdmin: opts?.isAdmin ?? opts?.adminRole === "write",
+    adminRole: opts?.adminRole,
     readBody: async () => opts?.body ?? {},
   };
 }
@@ -1109,6 +1117,216 @@ test("NCL exit quote replace_quote_id releases float reservation and rebalance b
     const burned = await runner.rebalancePairedTokens();
     assert.equal(burned, 1);
     assert.ok(burnedTx !== null);
+  } finally {
+    catalog.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("NCL admin auth split, console proxy CORS policy, and accepting_opens pause semantics", async () => {
+  // 1. Proxy origin/CORS/auth policy invariants
+  assert.throws(() => parseConsoleOrigins("http://console.example.com", { isMainnet: true }), /https/);
+  assert.throws(() => parseConsoleOrigins("https://console.example.com/path", { isMainnet: false }), /without path/);
+  const allowed = parseConsoleOrigins("https://console.arkade.sh, http://localhost:5173", { isMainnet: false });
+  assert.equal(allowed.has("https://console.arkade.sh"), true);
+  assert.equal(allowed.has("http://localhost:5173"), true);
+  assert.equal(isNclAdminPath("/api/v1/ncl/admin/status"), true);
+  assert.equal(isNclAdminPath("/api/v1/ncl/series"), false);
+  assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/series"), true);
+  assert.equal(isLoopbackOnlyAdminPath("POST", "/api/v1/ncl/admin/series", { allowProxySeriesRegister: true }), false);
+
+  const matchedCors = adminCorsHeaders("https://console.arkade.sh", allowed);
+  assert.equal(matchedCors["access-control-allow-origin"], "https://console.arkade.sh");
+  assert.match(matchedCors["access-control-allow-headers"] ?? "", /authorization/i);
+  const unmatchedCors = adminCorsHeaders("https://evil.example", allowed);
+  assert.equal(unmatchedCors["access-control-allow-origin"], undefined);
+
+  assert.equal(forwardAdminAuthHeader("/api/v1/ncl/series", "Bearer secret", allowed), undefined);
+  assert.equal(forwardAdminAuthHeader("/api/v1/ncl/admin/status", "Bearer secret", new Set()), undefined);
+  assert.equal(forwardAdminAuthHeader("/api/v1/ncl/admin/status", "Bearer secret", allowed), "Bearer secret");
+  assert.equal(forwardAdminAuthHeader("/api/v1/ncl/admin/keeper/heartbeat", "Bearer keeper", new Set()), "Bearer keeper");
+
+  // 2. Role split + accepting_opens pauses only new opens while keeping booked opens, exits, and lane renewals running
+  const dir = await mkdtemp(path.join(tmpdir(), "ncl-pause-opens-"));
+  const catalog = await openNclCatalog(dir);
+  try {
+    const nowSec = 1_800_000_000;
+    const expiry = BigInt(nowSec + 90 * 86_400);
+    let drainingState = false;
+    const genVault = bindNclGenesisVault({
+      publisherPk: PUBLISHER_PK,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+    });
+
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "mm-pause",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      fundingRate: 0.02,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.55,
+      minTenorS: 300,
+      limiter: new RfqLimiter({ maxPerClient: 100, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => drainingState,
+      setDraining: (next) => {
+        drainingState = next;
+      },
+      getOracle: () => ({ pubkey: bytesToHex(ORACLE_A), keyMismatch: false, spot: { cents: 5_000_000n, time: nowSec } }),
+      fetchSpot: async () => ({ cents: 5_000_000n, sources: ["test"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => 50_000_000n,
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+    });
+
+    const seriesBody = {
+      strike1: "2400000",
+      strike2: "0",
+      expiry: Number(expiry),
+      genesis_txid: "88".repeat(32),
+      placeholder_burn_txid: BURN_TXID,
+      bind_txids: [BIND_TXID_0],
+      genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+      oracle_pk: bytesToHex(ORACLE_A),
+      oracle_b: bytesToHex(ORACLE_B),
+      oracle_c: bytesToHex(ORACLE_C),
+      backup_pk_a: bytesToHex(BACKUP_A),
+      backup_pk_b: bytesToHex(BACKUP_B),
+    };
+
+    // Read token cannot register series, mutate series state, or toggle drain
+    const readReg = await handler(makeReq("POST", "/v1/ncl/admin/series", { body: seriesBody, adminRole: "read" }));
+    assert.equal(readReg?.status, 403);
+    const unauthDrain = await handler(makeReq("POST", "/v1/ncl/admin/drain", { body: { draining: true } }));
+    assert.equal(unauthDrain?.status, 401);
+    const readDrain = await handler(makeReq("POST", "/v1/ncl/admin/drain", { body: { draining: true }, adminRole: "read" }));
+    assert.equal(readDrain?.status, 403);
+
+    // Write token registers series and can toggle drain
+    const reg = await handler(makeReq("POST", "/v1/ncl/admin/series", { body: seriesBody, adminRole: "write" }));
+    assert.equal(reg?.status, 201);
+    const seriesId = String((reg!.body as { series_id: string }).series_id);
+
+    const drainOn = await handler(makeReq("POST", "/v1/ncl/admin/drain", { body: { draining: true }, adminRole: "write" }));
+    assert.equal(drainOn?.status, 200);
+    assert.equal(drainingState, true);
+    const drainOff = await handler(makeReq("POST", "/v1/ncl/admin/drain", { body: { draining: false }, adminRole: "write" }));
+    assert.equal(drainOff?.status, 200);
+    assert.equal(drainingState, false);
+
+    // Book an open quote BEFORE pausing opens
+    const openBefore = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "100000", payout_rail: "btc", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(openBefore?.status, 200);
+    const openQuoteId = String((openBefore!.body as { quote_id: string }).quote_id);
+    const openRow = catalog.getOpenQuote(openQuoteId)!;
+
+    // Pause opens only (accepting_opens = false, active remains true)
+    const readState = await handler(makeReq("POST", `/v1/ncl/admin/series/${seriesId}/state`, {
+      body: { accepting_opens: false },
+      adminRole: "read",
+    }));
+    assert.equal(readState?.status, 403);
+    const paused = await handler(makeReq("POST", `/v1/ncl/admin/series/${seriesId}/state`, {
+      body: { accepting_opens: false },
+      adminRole: "write",
+    }));
+    assert.equal(paused?.status, 200);
+    assert.deepEqual(paused?.body, {
+      series_id: seriesId,
+      symbol: catalog.getSeries(seriesId)!.symbol,
+      active: true,
+      accepting_opens: false,
+    });
+
+    // Public catalog hides paused series by default, reveals with include_paused=1
+    const catDefault = await handler(makeReq("GET", "/v1/ncl/series"));
+    assert.equal((catDefault!.body as { series: unknown[] }).series.length, 0);
+    const catPaused = await handler(makeReq("GET", "/v1/ncl/series?include_paused=1"));
+    assert.equal((catPaused!.body as { series: unknown[] }).series.length, 1);
+
+    // New open quote is refused with 409 "series paused", while early exit quoting STILL succeeds!
+    const blockedOpen = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "100000", payout_rail: "btc", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(blockedOpen?.status, 409);
+    const exitStillOk = await handler(makeReq("POST", "/v1/ncl/exit/quote", {
+      body: { series_id: seriesId, mode: "cashless", btc_notional_sats: "100000", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(exitStillOk?.status, 200);
+
+    // Runner still fills the already-booked open quote AND still renews mint lanes while accepting_opens=false!
+    const series = catalog.getSeries(seriesId)!;
+    const mintScript = hexToBytes(series.mintPkScriptHex);
+    const intentScript = hexToBytes(openRow.intentPkScript);
+    const reboardedScripts: string[] = [];
+    const runner = new NclDeskRunner({
+      catalog,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+      deskPkScript: DESK_VTXO.pkScript,
+      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
+      checkpoint: CHECKPOINT,
+      renewalWindowS: 3 * 86_400,
+      now: () => nowSec,
+      skipRunwayCheck: true,
+      listScriptCoins: async (sc) => {
+        if (sc === openRow.intentPkScript) {
+          return [{
+            txid: "91".repeat(32),
+            vout: 0,
+            value: Number(openRow.btcNotionalSats),
+            outpointKey: `${"91".repeat(32)}:0`,
+            expiresAt: nowSec + 500_000,
+            prevTx: fakePrevTx(intentScript, BigInt(openRow.btcNotionalSats)),
+            assets: [],
+          }];
+        }
+        if (sc === series.mintPkScriptHex) {
+          return [{
+            txid: BIND_TXID_0,
+            vout: 0,
+            value: Number(NCL_CARRIER_SATS),
+            outpointKey: `${BIND_TXID_0}:0`,
+            expiresAt: nowSec + 50_000,
+            prevTx: fakePrevTx(mintScript, NCL_CARRIER_SATS),
+            assets: [{ assetId: series.controlAssetId, amount: 1n }],
+          }];
+        }
+        return [];
+      },
+      listDeskCoins: async () => [{
+        txid: "92".repeat(32),
+        vout: 0,
+        value: 20_000_000,
+        outpointKey: `${"92".repeat(32)}:0`,
+        expiresAt: nowSec + 500_000,
+        prevTx: fakePrevTx(DESK_VTXO.pkScript, 20_000_000n),
+        assets: [],
+      }],
+      toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode(), expiresAt: coin.expiresAt }),
+      submitCovenantTx: async () => "93".repeat(32),
+      submitReboardIntent: async (proof) => {
+        reboardedScripts.push(bytesToHex(proof.proofTx.getOutput(0).script!));
+      },
+    });
+    assert.equal(await runner.fillFundedOpenQuotes(nowSec), 1);
+    assert.equal(catalog.getOpenQuote(openQuoteId)?.status, "filled");
+    const renewed = await runner.renewExpiringSeriesVtxos(nowSec);
+    assert.equal(renewed.renewedCoins, 1);
+    assert.deepEqual(reboardedScripts, [series.mintPkScriptHex]);
   } finally {
     catalog.close();
     await rm(dir, { recursive: true, force: true });

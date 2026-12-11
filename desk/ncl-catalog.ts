@@ -15,7 +15,12 @@ export type NclRegisteredSeries = NclSeriesDescriptor & {
   backupPkB: string;
   emergencyDelay: number;
   active: boolean;
+  acceptingOpens: boolean;
   createdAt: number;
+};
+
+export type NclSeriesRegistrationInput = Omit<NclRegisteredSeries, "acceptingOpens"> & {
+  acceptingOpens?: boolean;
 };
 
 export type NclQuoteStatus = "open" | "filled" | "expired" | "cancelled";
@@ -132,6 +137,7 @@ type SeriesDbRow = {
   backup_pk_b: string;
   emergency_delay: number;
   active: number;
+  accepting_opens: number;
   created_at: number;
 };
 
@@ -212,6 +218,7 @@ function rowToSeries(r: SeriesDbRow): NclRegisteredSeries {
     backupPkB: r.backup_pk_b,
     emergencyDelay: r.emergency_delay,
     active: r.active === 1,
+    acceptingOpens: r.accepting_opens !== 0,
     createdAt: r.created_at,
   };
 }
@@ -283,6 +290,7 @@ export class NclCatalog {
   private readonly stmtGetSeries: StatementSync;
   private readonly stmtListSeries: StatementSync;
   private readonly stmtSetSeriesActive: StatementSync;
+  private readonly stmtSetSeriesAcceptingOpens: StatementSync;
   private readonly stmtInsertOpenQuote: StatementSync;
   private readonly stmtGetOpenQuote: StatementSync;
   private readonly stmtListOpenQuotesByStatus: StatementSync;
@@ -330,6 +338,7 @@ export class NclCatalog {
         backup_pk_b TEXT NOT NULL,
         emergency_delay INTEGER NOT NULL,
         active INTEGER NOT NULL DEFAULT 1,
+        accepting_opens INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL
       );
 
@@ -362,6 +371,11 @@ export class NclCatalog {
       );
       CREATE INDEX IF NOT EXISTS idx_ncl_open_status ON ncl_open_quotes(status, deadline);
     `);
+    try {
+      this.db.exec(`ALTER TABLE ncl_series ADD COLUMN accepting_opens INTEGER NOT NULL DEFAULT 1`);
+    } catch {
+      // Column already present on freshly created or migrated tables.
+    }
     try {
       this.db.exec(`ALTER TABLE ncl_open_quotes ADD COLUMN min_coin_expiry INTEGER`);
     } catch {
@@ -400,20 +414,21 @@ export class NclCatalog {
         control_asset_id, long_asset_id, short_asset_id,
         vault_address, mint_address, vault_pk_script, mint_pk_script,
         lane_count, oracle_pk, oracle_b_pk, oracle_c_pk,
-        backup_pk_a, backup_pk_b, emergency_delay, active, created_at
+        backup_pk_a, backup_pk_b, emergency_delay, active, accepting_opens, created_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?
       )
       ON CONFLICT(series_id) DO NOTHING
     `);
     this.stmtGetSeries = this.db.prepare(`SELECT * FROM ncl_series WHERE series_id = ?`);
     this.stmtListSeries = this.db.prepare(`SELECT * FROM ncl_series ORDER BY CAST(expiry AS INTEGER) ASC, CAST(strike1 AS INTEGER) ASC, CAST(strike2 AS INTEGER) ASC`);
     this.stmtSetSeriesActive = this.db.prepare(`UPDATE ncl_series SET active = ? WHERE series_id = ?`);
+    this.stmtSetSeriesAcceptingOpens = this.db.prepare(`UPDATE ncl_series SET accepting_opens = ? WHERE series_id = ?`);
 
     this.stmtInsertOpenQuote = this.db.prepare(`
       INSERT INTO ncl_open_quotes (
@@ -473,7 +488,7 @@ export class NclCatalog {
   }
 
   /** Register a verified NCL series. Returns `false` if `seriesId` already exists (immutable once registered). */
-  registerSeries(series: NclRegisteredSeries): boolean {
+  registerSeries(series: NclSeriesRegistrationInput): boolean {
     const res = this.stmtUpsertSeries.run(
       series.seriesId,
       series.symbol,
@@ -500,6 +515,7 @@ export class NclCatalog {
       series.backupPkB,
       series.emergencyDelay,
       series.active ? 1 : 0,
+      series.acceptingOpens === false ? 0 : 1,
       series.createdAt,
     );
     return Number(res.changes) > 0;
@@ -510,12 +526,13 @@ export class NclCatalog {
     return row ? rowToSeries(row) : null;
   }
 
-  listSeries(opts?: { activeOnly?: boolean; nowSec?: number }): NclRegisteredSeries[] {
+  listSeries(opts?: { activeOnly?: boolean; acceptingOpensOnly?: boolean; nowSec?: number }): NclRegisteredSeries[] {
     const rows = this.stmtListSeries.all() as unknown as SeriesDbRow[];
     return rows
       .map(rowToSeries)
       .filter((s) => {
         if (opts?.activeOnly && !s.active) return false;
+        if (opts?.acceptingOpensOnly && !s.acceptingOpens) return false;
         if (opts?.nowSec !== undefined && Number(s.expiry) <= opts.nowSec) return false;
         return true;
       });
@@ -523,6 +540,11 @@ export class NclCatalog {
 
   setSeriesActive(seriesId: string, active: boolean): boolean {
     const res = this.stmtSetSeriesActive.run(active ? 1 : 0, seriesId);
+    return Number(res.changes) > 0;
+  }
+
+  setSeriesAcceptingOpens(seriesId: string, acceptingOpens: boolean): boolean {
+    const res = this.stmtSetSeriesAcceptingOpens.run(acceptingOpens ? 1 : 0, seriesId);
     return Number(res.changes) > 0;
   }
 

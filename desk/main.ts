@@ -56,7 +56,7 @@ import { fetchOracleFixing, fetchOracleStatus, parseOracleKey, parseOracleLatest
 import { duePositions, settlementPositions, termsFor as watchTermsFor } from "../settle/positions.ts";
 import { Progress } from "../settle/progress.ts";
 import { reboardOptionVault, refundOptionQuote, settleOptionQuote, settleOptionWithFallback } from "../settle/vault.ts";
-import { createDeskApiHandler, type VaultCoinView } from "./api.ts";
+import { createDeskApiHandler, type AdminRole, type VaultCoinView } from "./api.ts";
 import { Book, hasOracle, outlay, pageQuotes, quoteCounts, type QuoteFilter, type QuoteRow } from "./book.ts";
 import { CloseCoordinator, fetchClosedVaultTxid, fetchLiveVaultPrev, type CloseDeskContext } from "./close.ts";
 import { countFill, countQuote, emptyHour, hourLine, msUntilNextHour } from "./digest.ts";
@@ -141,6 +141,16 @@ const arkUrl = process.env.ARK_URL?.trim() || defaults.arkUrl;
 const emulatorUrl = process.env.EMULATOR_URL?.trim() || defaults.emulatorUrl;
 const oracleUrl = serviceOrigin(required("ORACLE_URL"));
 const deskAdmin = process.env.DESK_ADMIN?.trim() || "";
+const deskAdminRead = process.env.DESK_ADMIN_READ?.trim() || "";
+const keeperToken = process.env.KEEPER_TOKEN?.trim() || "";
+if (deskAdminRead) {
+  if (deskAdminRead.length < 16) throw new Error("DESK_ADMIN_READ must be at least 16 characters");
+  if (deskAdmin && deskAdminRead === deskAdmin) throw new Error("DESK_ADMIN_READ must differ from DESK_ADMIN");
+}
+if (keeperToken) {
+  if (keeperToken.length < 16) throw new Error("KEEPER_TOKEN must be at least 16 characters");
+  if (deskAdmin && keeperToken === deskAdmin) throw new Error("KEEPER_TOKEN must differ from DESK_ADMIN");
+}
 const envOraclePubkey = optionalXOnlyHexEnv("ORACLE_PUBKEY") ?? null;
 const allowedKinds = allowedKindsEnv();
 const allowedSides: readonly OptionSide[] = [1];
@@ -1012,6 +1022,9 @@ const handleNclApi = nclCatalog
       exitDelayS: netProfile.exit,
       limiter: httpLimiter,
       isDraining: () => draining,
+      setDraining: (next) => {
+        draining = next;
+      },
       getOracle: () => ({ pubkey: oraclePubkey, keyMismatch: oracleKeyMismatch, spot: oracleSpot }),
       fetchSpot: async (fresh) => {
         const tick = await spotCents(Date.now(), fresh ? { fresh: true } : undefined);
@@ -1241,12 +1254,24 @@ const handleDeskApi = createDeskApiHandler({
   onNclRequest: handleNclApi,
 });
 
-function deskAuthorized(header: string | undefined): boolean {
-  if (!deskAdmin) return false;
-  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
+function tokenMatches(presented: string, expected: string): boolean {
+  if (!expected || !presented) return false;
   const left = createHash("sha256").update(presented).digest();
-  const right = createHash("sha256").update(deskAdmin).digest();
+  const right = createHash("sha256").update(expected).digest();
   return timingSafeEqual(left, right);
+}
+
+function resolveAuthRole(header: string | undefined): AdminRole {
+  const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
+  if (!presented) return "none";
+  if (tokenMatches(presented, deskAdmin)) return "write";
+  if (tokenMatches(presented, deskAdminRead)) return "read";
+  if (tokenMatches(presented, keeperToken)) return "keeper";
+  return "none";
+}
+
+function deskAuthorized(header: string | undefined): boolean {
+  return resolveAuthRole(header) === "write";
 }
 
 function readJsonBody(req: http.IncomingMessage, maxBytes = 16_384): Promise<Record<string, unknown>> {
@@ -1325,12 +1350,14 @@ const server = http.createServer((req, res) => {
       return;
     }
     const callerKey = String(req.headers["x-sovereign-client"] ?? req.socket?.remoteAddress ?? "http");
+    const adminRole = resolveAuthRole(req.headers.authorization);
     const apiRes = await handleDeskApi({
       method: req.method ?? "GET",
       pathname: url.pathname,
       searchParams: url.searchParams,
       callerKey,
-      isAdmin: deskAuthorized(req.headers.authorization),
+      isAdmin: adminRole === "write",
+      adminRole,
       readBody: (maxBytes) => readJsonBody(req, maxBytes),
     });
     if (apiRes) {

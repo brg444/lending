@@ -80,14 +80,22 @@ export type DeskApiDeps = {
   onNclRequest?: (req: DeskApiRequest) => Promise<ApiResponse | null>;
 };
 
+export type AdminRole = "none" | "read" | "write" | "keeper";
+
 export type DeskApiRequest = {
   method: string;
   pathname: string;
   searchParams: URLSearchParams;
   callerKey: string;
   isAdmin?: boolean;
+  adminRole?: AdminRole;
   readBody: (maxBytes: number) => Promise<unknown>;
 };
+
+export function resolveAdminRole(req: Pick<DeskApiRequest, "isAdmin" | "adminRole">): AdminRole {
+  if (req.adminRole) return req.adminRole;
+  return req.isAdmin ? "write" : "none";
+}
 
 function takeCooldown(map: Map<string, number>, key: string, nowMs: number, windowMs: number): boolean {
   const prev = map.get(key);
@@ -257,7 +265,8 @@ export function createDeskApiHandler(deps: DeskApiDeps) {
       const script = searchParams.get("script")?.trim().toLowerCase() ?? "";
       if (pubkey && !HEX64.test(pubkey)) return { status: 400, body: { error: "invalid pubkey" } };
       if (script && !P2TR_SCRIPT.test(script)) return { status: 400, body: { error: "invalid script" } };
-      if (!pubkey && !script && !req.isAdmin) {
+      const role = resolveAdminRole(req);
+      if (!pubkey && !script && role !== "read" && role !== "write") {
         return { status: 400, body: { error: "pubkey or script filter required" } };
       }
       const includeClosed = searchParams.get("include_closed") !== "0" && searchParams.get("include_closed") !== "false";

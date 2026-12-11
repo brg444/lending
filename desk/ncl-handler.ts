@@ -27,7 +27,7 @@ import {
   nclSeriesId,
 } from "../protocol/ncl-series.ts";
 import type { OracleLatest } from "../settle/oracle.ts";
-import type { ApiResponse, DeskApiRequest } from "./api.ts";
+import { resolveAdminRole, type ApiResponse, type DeskApiRequest } from "./api.ts";
 import { optionSpot } from "./guards.ts";
 import {
   type NclCatalog,
@@ -88,6 +88,7 @@ export type NclDeskContext = {
   limiter: RfqLimiter;
   now?: () => number;
   isDraining: () => boolean;
+  setDraining?: (draining: boolean) => void;
   getOracle: () => { pubkey: string | null; keyMismatch: boolean; spot: OracleLatest | null };
   fetchSpot: (fresh?: boolean) => Promise<{ cents: bigint; sources: string[] }>;
   fetchSurface: () => Promise<SurfacePoint[]>;
@@ -177,6 +178,7 @@ function serializeSeries(
     expiry: Number(s.expiry),
     lane_count: s.laneCount,
     active: s.active,
+    accepting_opens: s.acceptingOpens,
     assets: {
       control: s.controlAssetId,
       long: s.longAssetId,
@@ -422,6 +424,16 @@ export function createNclApiHandler(ctx: NclDeskContext) {
     return true;
   }
 
+  function requireAdmin(req: DeskApiRequest, level: "read" | "write" | "keeper"): ApiResponse | null {
+    const role = resolveAdminRole(req);
+    if (role === "none") return { status: 401, body: { error: "unauthorized" } };
+    if (level === "write" && role !== "write") return { status: 403, body: { error: "write token required" } };
+    if (level === "read" && role !== "read" && role !== "write") {
+      return { status: 403, body: { error: "read token required" } };
+    }
+    return null;
+  }
+
   return async function handleNcl(req: DeskApiRequest): Promise<ApiResponse | null> {
     const { method, pathname, searchParams, callerKey } = req;
     if (!pathname.startsWith("/v1/ncl")) return null;
@@ -430,8 +442,10 @@ export function createNclApiHandler(ctx: NclDeskContext) {
     if (method === "GET" && pathname === "/v1/ncl/series") {
       const now = nowSec();
       const includeExpired = searchParams.get("include_expired") === "1" || searchParams.get("include_expired") === "true";
+      const includePaused = includeExpired || searchParams.get("include_paused") === "1" || searchParams.get("include_paused") === "true";
       const rows = ctx.catalog.listSeries({
         activeOnly: !includeExpired,
+        acceptingOpensOnly: !includePaused,
         ...(includeExpired ? {} : { nowSec: now }),
       });
 
@@ -540,9 +554,10 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       return { status: 200, body: serializeSeries(series, indicative, stats) };
     }
 
-    // 3. POST /v1/ncl/admin/series — Register a verified NCL series (admin bearer only)
+    // 3. POST /v1/ncl/admin/series — Register a verified NCL series (write admin bearer only)
     if (method === "POST" && pathname === "/v1/ncl/admin/series") {
-      if (!req.isAdmin) return { status: 401, body: { error: "unauthorized" } };
+      const denied = requireAdmin(req, "write");
+      if (denied) return denied;
       let raw: unknown;
       try {
         raw = await req.readBody(16_384);
@@ -653,6 +668,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         backupPkB,
         emergencyDelay,
         active: body.active !== false,
+        acceptingOpens: body.accepting_opens !== false,
         createdAt: nowSec(),
       };
 
@@ -669,6 +685,62 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         return { status: 409, body: { error: "series already registered", series_id: seriesId } };
       }
       return { status: 201, body: serializeSeries(record, null) };
+    }
+
+    // 3b. POST /v1/ncl/admin/series/:seriesId/state — Pause/resume opens or active state (write admin only)
+    const seriesStateMatch = /^\/v1\/ncl\/admin\/series\/([0-9a-f]{16})\/state$/.exec(pathname);
+    if (method === "POST" && seriesStateMatch) {
+      const denied = requireAdmin(req, "write");
+      if (denied) return denied;
+      let raw: unknown;
+      try {
+        raw = await req.readBody(2_048);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "bad request";
+        return { status: msg === "body too large" ? 413 : 400, body: { error: msg } };
+      }
+      const body = asObject(raw);
+      if (!body) return { status: 400, body: { error: "json" } };
+      const hasAccepting = typeof body.accepting_opens === "boolean";
+      const hasActive = typeof body.active === "boolean";
+      if (!hasAccepting && !hasActive) {
+        return { status: 400, body: { error: "accepting_opens or active boolean required" } };
+      }
+      const seriesId = seriesStateMatch[1]!;
+      const existing = ctx.catalog.getSeries(seriesId);
+      if (!existing) return { status: 404, body: { error: "series not found" } };
+      if (hasAccepting) ctx.catalog.setSeriesAcceptingOpens(seriesId, body.accepting_opens as boolean);
+      if (hasActive) ctx.catalog.setSeriesActive(seriesId, body.active as boolean);
+      const updated = ctx.catalog.getSeries(seriesId)!;
+      return {
+        status: 200,
+        body: {
+          series_id: updated.seriesId,
+          symbol: updated.symbol,
+          active: updated.active,
+          accepting_opens: updated.acceptingOpens,
+        },
+      };
+    }
+
+    // 3c. POST /v1/ncl/admin/drain — Toggle global drain mode (write admin only)
+    if (method === "POST" && pathname === "/v1/ncl/admin/drain") {
+      const denied = requireAdmin(req, "write");
+      if (denied) return denied;
+      if (!ctx.setDraining) return { status: 501, body: { error: "drain control not configured" } };
+      let raw: unknown;
+      try {
+        raw = await req.readBody(1_024);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "bad request";
+        return { status: msg === "body too large" ? 413 : 400, body: { error: msg } };
+      }
+      const body = asObject(raw);
+      if (!body || typeof body.draining !== "boolean") {
+        return { status: 400, body: { error: "draining boolean required" } };
+      }
+      ctx.setDraining(body.draining);
+      return { status: 200, body: { draining: ctx.isDraining() } };
     }
 
     // 4. POST /v1/ncl/quote — Competitive Loan Opening RFQ (preview or firm)
@@ -694,6 +766,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (!SERIES_ID_RE.test(seriesId)) return { status: 400, body: { error: "invalid series_id" } };
       const series = ctx.catalog.getSeries(seriesId);
       if (!series || !series.active) return { status: 404, body: { error: "series not found" } };
+      if (!series.acceptingOpens) return { status: 409, body: { error: "series paused" } };
       if (Number(series.expiry) - now < ctx.minTenorS) {
         return { status: 400, body: { error: "series too close to expiry" } };
       }

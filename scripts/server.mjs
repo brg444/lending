@@ -14,6 +14,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { schnorr } from "@noble/curves/secp256k1.js";
+import {
+  adminCorsHeaders,
+  forwardAdminAuthHeader,
+  isLoopbackOnlyAdminPath,
+  isNclAdminPath,
+  parseConsoleOrigins,
+} from "./console-proxy.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const home = path.resolve(process.env.LENDING_DATA_DIR?.trim() || path.join(os.homedir(), ".lending-server"));
@@ -51,6 +58,12 @@ const API_CORS_HEADERS = {
 
 const apiRfqHits = new Map();
 const apiActionHits = new Map();
+const adminGetHits = new Map();
+const adminPostHits = new Map();
+const adminAuthFailHits = new Map();
+const CONSOLE_ORIGINS = parseConsoleOrigins(process.env.CONSOLE_ORIGINS, { isMainnet });
+const ALLOW_PROXY_SERIES_REGISTER =
+  process.env.ALLOW_PROXY_SERIES_REGISTER === "1" || process.env.ALLOW_PROXY_SERIES_REGISTER?.trim().toLowerCase() === "true";
 const TRUST_PROXY_HOPS = Math.max(0, Number.isFinite(Number(process.env.TRUST_PROXY_HOPS)) ? Math.floor(Number(process.env.TRUST_PROXY_HOPS)) : 1);
 
 function allowSlidingIp(map, ip, maxPerWindow, windowMs = 60_000, nowMs = Date.now()) {
@@ -345,7 +358,10 @@ function startPublicServer() {
     }
 
     if (req.method === "OPTIONS") {
-      res.writeHead(204, { ...SECURITY_HEADERS, ...API_CORS_HEADERS, "cache-control": "no-store" });
+      const cors = isNclAdminPath(url.pathname)
+        ? adminCorsHeaders(req.headers.origin, CONSOLE_ORIGINS)
+        : API_CORS_HEADERS;
+      res.writeHead(204, { ...SECURITY_HEADERS, ...cors, "cache-control": "no-store" });
       res.end();
       return;
     }
@@ -377,44 +393,80 @@ function startPublicServer() {
     }
 
     if (!oracleOnly && url.pathname.startsWith("/api/v1/")) {
+      const isAdminPath = isNclAdminPath(url.pathname);
+      const corsHeaders = isAdminPath
+        ? adminCorsHeaders(req.headers.origin, CONSOLE_ORIGINS)
+        : API_CORS_HEADERS;
       if (req.method !== "GET" && req.method !== "POST") {
-        sendJson(res, 405, { error: "method not allowed" }, { ...API_CORS_HEADERS, allow: "GET, POST, OPTIONS" });
+        sendJson(res, 405, { error: "method not allowed" }, { ...corsHeaders, allow: "GET, POST, OPTIONS" });
+        return;
+      }
+      if (isLoopbackOnlyAdminPath(req.method, url.pathname, { allowProxySeriesRegister: ALLOW_PROXY_SERIES_REGISTER })) {
+        sendJson(res, 403, { error: "series registration is loopback-only" }, corsHeaders);
         return;
       }
       const ip = clientIp(req);
-      const isRfqPost =
-        req.method === "POST"
-        && (url.pathname === "/api/v1/rfq"
-          || url.pathname === "/api/v1/ncl/quote"
-          || url.pathname === "/api/v1/ncl/exit/quote");
-      const isActionPost = req.method === "POST" && !isRfqPost;
-      if (isRfqPost && !allowSlidingIp(apiRfqHits, ip, 60)) {
-        sendJson(res, 429, { error: "Too many quote requests. Try again shortly." }, API_CORS_HEADERS);
-        return;
-      }
-      if (isActionPost && !allowSlidingIp(apiActionHits, ip, 10)) {
-        sendJson(res, 429, { error: "Too many action requests. Try again shortly." }, API_CORS_HEADERS);
-        return;
+      if (isAdminPath) {
+        const failHits = adminAuthFailHits.get(ip)?.filter((t) => t > Date.now() - 60_000) ?? [];
+        if (failHits.length >= 10) {
+          sendJson(res, 429, { error: "Too many authentication failures. Try again shortly." }, corsHeaders);
+          return;
+        }
+        if (req.method === "GET" && !allowSlidingIp(adminGetHits, ip, 120)) {
+          sendJson(res, 429, { error: "Too many admin requests. Try again shortly." }, corsHeaders);
+          return;
+        }
+        if (req.method === "POST" && !allowSlidingIp(adminPostHits, ip, 20)) {
+          sendJson(res, 429, { error: "Too many admin action requests. Try again shortly." }, corsHeaders);
+          return;
+        }
+      } else {
+        const isRfqPost =
+          req.method === "POST"
+          && (url.pathname === "/api/v1/rfq"
+            || url.pathname === "/api/v1/ncl/quote"
+            || url.pathname === "/api/v1/ncl/exit/quote");
+        const isActionPost = req.method === "POST" && !isRfqPost;
+        if (isRfqPost && !allowSlidingIp(apiRfqHits, ip, 60)) {
+          sendJson(res, 429, { error: "Too many quote requests. Try again shortly." }, corsHeaders);
+          return;
+        }
+        if (isActionPost && !allowSlidingIp(apiActionHits, ip, 10)) {
+          sendJson(res, 429, { error: "Too many action requests. Try again shortly." }, corsHeaders);
+          return;
+        }
       }
       const targetPath = url.pathname.slice("/api".length);
       const upstreamUrl = `${deskUrl}${targetPath}${url.search}`;
       const forwardHeaders = { "x-sovereign-client": `ip:${ip}` };
+      const authHeader = forwardAdminAuthHeader(url.pathname, req.headers.authorization, CONSOLE_ORIGINS);
+      if (authHeader) forwardHeaders.authorization = authHeader;
+      const noteAuthFailure = (status) => {
+        if (isAdminPath && (status === 401 || status === 403)) {
+          allowSlidingIp(adminAuthFailHits, ip, 100);
+        }
+      };
       if (req.method === "GET") {
-        fetch(upstreamUrl, { headers: forwardHeaders, signal: AbortSignal.timeout(10_000) })
+        fetch(upstreamUrl, { headers: forwardHeaders, signal: AbortSignal.timeout(15_000) })
           .then(async (upstream) => {
+            noteAuthFailure(upstream.status);
             const text = await upstream.text();
             if (res.headersSent) return;
             res.writeHead(upstream.status, {
               ...SECURITY_HEADERS,
-              ...API_CORS_HEADERS,
+              ...corsHeaders,
               "content-type": "application/json; charset=utf-8",
               "cache-control": "no-store",
             });
             res.end(text);
           })
-          .catch(() => sendJson(res, 502, { error: "desk" }, API_CORS_HEADERS));
+          .catch(() => sendJson(res, 502, { error: "desk" }, corsHeaders));
         return;
       }
+      const isRfqPost =
+        url.pathname === "/api/v1/rfq"
+        || url.pathname === "/api/v1/ncl/quote"
+        || url.pathname === "/api/v1/ncl/exit/quote";
       const maxBytes = isRfqPost ? 16_384 : 4_096;
       const chunks = [];
       let size = 0;
@@ -424,7 +476,7 @@ function startPublicServer() {
         if (size > maxBytes) {
           if (!tooBig) {
             tooBig = true;
-            sendJson(res, 413, { error: "body too large" }, API_CORS_HEADERS);
+            sendJson(res, 413, { error: "body too large" }, corsHeaders);
             req.destroy();
           }
           return;
@@ -440,17 +492,18 @@ function startPublicServer() {
           signal: AbortSignal.timeout(25_000),
         })
           .then(async (upstream) => {
+            noteAuthFailure(upstream.status);
             const text = await upstream.text();
             if (res.headersSent) return;
             res.writeHead(upstream.status, {
               ...SECURITY_HEADERS,
-              ...API_CORS_HEADERS,
+              ...corsHeaders,
               "content-type": "application/json; charset=utf-8",
               "cache-control": "no-store",
             });
             res.end(text);
           })
-          .catch(() => sendJson(res, 502, { error: "desk" }, API_CORS_HEADERS));
+          .catch(() => sendJson(res, 502, { error: "desk" }, corsHeaders));
       });
       return;
     }
@@ -471,6 +524,7 @@ async function oracleUp(key) {
     ...(process.env.PEER_ORACLE_URLS?.trim() ? { PEER_ORACLE_URLS: process.env.PEER_ORACLE_URLS.trim() } : {}),
     ...(process.env.PEER_ADOPT_DELAY_S?.trim() ? { PEER_ADOPT_DELAY_S: process.env.PEER_ADOPT_DELAY_S.trim() } : {}),
     ...(process.env.PEER_WAIT_S?.trim() ? { PEER_WAIT_S: process.env.PEER_WAIT_S.trim() } : {}),
+    ...(process.env.ALERT_WEBHOOK_URL?.trim() ? { ALERT_WEBHOOK_URL: process.env.ALERT_WEBHOOK_URL.trim() } : {}),
     SAMPLE_MS: process.env.SAMPLE_MS?.trim() || "20000",
     DATA_DIR: path.join(home, "oracle"),
     HOST: "127.0.0.1",
@@ -518,6 +572,9 @@ async function deskUp(key, oraclePubkey) {
     "DESK_MIN_TENOR_S",
     "DESK_MAX_TENOR_S",
     "DESK_LOG",
+    "DESK_ADMIN_READ",
+    "KEEPER_TOKEN",
+    "ALERT_WEBHOOK_URL",
     "NCL_ENABLED",
     "NCL_USD_ASSET_ID",
     "NCL_USD_DECIMALS",
