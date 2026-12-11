@@ -957,3 +957,160 @@ test("NCL Satora rail pinning: enforces exact payout_amount within 1% and min_co
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("NCL exit quote replace_quote_id releases float reservation and rebalance burns multi-asset usd_repay Long coins", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ncl-replace-rebalance-"));
+  const catalog = await openNclCatalog(dir);
+  try {
+    const nowSec = 1_800_000_000;
+    const expiry = BigInt(nowSec + 90 * 86_400);
+    const strike1 = 2_400_000n;
+    const usdAssetId = "2c8d2405312a3acaefcbd5d9a996cdb0baaeb6b8f9d4b7a3545dcefb7ced94200000";
+    const genVault = bindNclGenesisVault({
+      publisherPk: PUBLISHER_PK,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+    });
+
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "mm-replace",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      usdAssetId,
+      usdDecimals: 2,
+      fundingRate: 0.02,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.55,
+      minTenorS: 300,
+      limiter: new RfqLimiter({ maxPerClient: 100, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => false,
+      getOracle: () => ({ pubkey: bytesToHex(ORACLE_A), keyMismatch: false, spot: { cents: 5_000_000n, time: nowSec } }),
+      fetchSpot: async () => ({ cents: 5_000_000n, sources: ["test"] }),
+      fetchSurface: async () => [],
+      // Tight float (900k sats): fits one 800k exit quote, NOT two simultaneously!
+      getDeskBtcFloatSats: async () => 900_000n,
+      getDeskUsdFloatUnits: async () => 10_000_000n,
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+    });
+
+    const reg = await handler(makeReq("POST", "/v1/ncl/admin/series", {
+      isAdmin: true,
+      body: {
+        strike1: strike1.toString(),
+        strike2: "0",
+        expiry: Number(expiry),
+        genesis_txid: "77".repeat(32),
+        placeholder_burn_txid: BURN_TXID,
+        bind_txids: [BIND_TXID_0],
+        genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+        oracle_pk: bytesToHex(ORACLE_A),
+        oracle_b: bytesToHex(ORACLE_B),
+        oracle_c: bytesToHex(ORACLE_C),
+        backup_pk_a: bytesToHex(BACKUP_A),
+        backup_pk_b: bytesToHex(BACKUP_B),
+      },
+    }));
+    assert.equal(reg?.status, 201);
+    const seriesId = String((reg!.body as { series_id: string }).series_id);
+    const series = catalog.getSeries(seriesId)!;
+
+    // 1. First firm usd_repay quote reserves 800k of 900k float
+    const q1 = await handler(makeReq("POST", "/v1/ncl/exit/quote", {
+      body: { series_id: seriesId, mode: "usd_repay", btc_notional_sats: "800000", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(q1?.status, 200);
+    const q1Id = String((q1!.body as { quote_id: string }).quote_id);
+
+    // 2. Without replace_quote_id, switching to cashless hits 503 float short
+    const q2Fail = await handler(makeReq("POST", "/v1/ncl/exit/quote", {
+      body: { series_id: seriesId, mode: "cashless", btc_notional_sats: "800000", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(q2Fail?.status, 503);
+
+    // 3. With replace_quote_id from same caller/userPk, old quote is released and cashless succeeds!
+    const q2Ok = await handler(makeReq("POST", "/v1/ncl/exit/quote", {
+      body: {
+        series_id: seriesId,
+        mode: "cashless",
+        btc_notional_sats: "800000",
+        user_pk: USER_PK_HEX,
+        replace_quote_id: q1Id,
+      },
+    }));
+    assert.equal(q2Ok?.status, 200);
+    assert.equal(catalog.getExitQuote(q1Id)?.status, "expired");
+
+    // 4. rebalancePairedTokens burns a 2-asset [Long, USDT-W] coin from usd_repay and preserves USDT-W!
+    let burnedTx: unknown = null;
+    const runner = new NclDeskRunner({
+      catalog,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+      deskPkScript: DESK_VTXO.pkScript,
+      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
+      checkpoint: CHECKPOINT,
+      now: () => nowSec,
+      listScriptCoins: async (scriptHex) =>
+        scriptHex === series.vaultPkScriptHex
+          ? [
+              {
+                txid: "aa".repeat(32),
+                vout: 0,
+                value: 57_173,
+                outpointKey: `${"aa".repeat(32)}:0`,
+                prevTx: fakePrevTx(hexToBytes(series.vaultPkScriptHex), 57_173n),
+              },
+            ]
+          : [],
+      listDeskCoins: async () => [
+        {
+          txid: "bb".repeat(32),
+          vout: 1,
+          value: 330,
+          outpointKey: `${"bb".repeat(32)}:1`,
+          prevTx: fakePrevTx(DESK_VTXO.pkScript, 330n),
+          assets: [
+            { assetId: series.longAssetId, amount: 57_173n },
+            { assetId: usdAssetId, amount: 1_004n },
+          ],
+        },
+        {
+          txid: "cc".repeat(32),
+          vout: 4,
+          value: 330,
+          outpointKey: `${"cc".repeat(32)}:4`,
+          prevTx: fakePrevTx(DESK_VTXO.pkScript, 330n),
+          assets: [{ assetId: series.shortAssetId, amount: 57_173n }],
+        },
+      ],
+      toDeskSignedSpend: (coin) => ({
+        coin,
+        tapLeafScript: DESK_VTXO.forfeit(),
+        tapTree: DESK_VTXO.encode(),
+      }),
+      submitCovenantTx: async (built) => {
+        burnedTx = built;
+        return "dd".repeat(32);
+      },
+      submitReboardIntent: async () => {},
+    });
+
+    const burned = await runner.rebalancePairedTokens();
+    assert.equal(burned, 1);
+    assert.ok(burnedTx !== null);
+  } finally {
+    catalog.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

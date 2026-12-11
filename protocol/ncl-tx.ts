@@ -377,6 +377,8 @@ export function buildNclVaultBurn(input: {
   tokenSpends: SignedSpend[];
   longInputs: { tokenSpendIndex: number; amount: bigint }[];
   shortInputs: { tokenSpendIndex: number; amount: bigint }[];
+  /** Extra non-Long/Short assets carried on `tokenSpends` (e.g. Rail B USD from `usd_repay`) forwarded to `tokenChangePkScript`. */
+  passthroughAssets?: { tokenSpendIndex: number; assetId: string; amount: bigint }[];
   burnQty: bigint;
   recipientPkScript: Uint8Array;
   tokenChangePkScript?: Uint8Array;
@@ -400,8 +402,20 @@ export function buildNclVaultBurn(input: {
   const longChange = longInSum - input.burnQty;
   const shortChange = shortInSum - input.burnQty;
 
+  const passthroughByAsset = new Map<string, { tokenSpendIndex: number; amount: bigint }[]>();
+  for (const extra of input.passthroughAssets ?? []) {
+    if (extra.amount <= 0n) continue;
+    const id = extra.assetId.toLowerCase();
+    if (id === input.series.assetIds.longAssetId || id === input.series.assetIds.shortAssetId) {
+      throw new Error(`passthroughAssets must not include series Long/Short asset ${id}`);
+    }
+    const list = passthroughByAsset.get(id) ?? [];
+    list.push({ tokenSpendIndex: extra.tokenSpendIndex, amount: extra.amount });
+    passthroughByAsset.set(id, list);
+  }
+
   const tokenSatsIn = input.tokenSpends.reduce((s, sp) => s + BigInt(sp.coin.value), 0n);
-  const hasTokenChange = longChange > 0n || shortChange > 0n;
+  const hasTokenChange = longChange > 0n || shortChange > 0n || passthroughByAsset.size > 0;
   const tokenChangeSats = hasTokenChange ? NCL_CARRIER_SATS : 0n;
   const recipientSats = input.burnQty + tokenSatsIn - tokenChangeSats - vaultTopUp;
   if (recipientSats < DUST_SATS) {
@@ -431,6 +445,16 @@ export function buildNclVaultBurn(input: {
       shortChange > 0n ? [AssetOutput.create(tokenChangeVout, shortChange)] : [],
       [],
     ),
+    ...[...passthroughByAsset.entries()].map(([assetId, ins]) => {
+      const total = ins.reduce((s, x) => s + x.amount, 0n);
+      return AssetGroup.create(
+        AssetId.fromString(assetId),
+        null,
+        ins.map((x) => AssetInput.create(1 + x.tokenSpendIndex, x.amount)),
+        [AssetOutput.create(tokenChangeVout, total)],
+        [],
+      );
+    }),
   ];
 
   return build(

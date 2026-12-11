@@ -786,6 +786,13 @@ export function createNclApiHandler(ctx: NclDeskContext) {
 
       // Firm booking checks
       ctx.catalog.expireStaleQuotes(now);
+      const replaceOpenId = typeof body.replace_quote_id === "string" ? body.replace_quote_id.trim().toLowerCase() : "";
+      if (HEX64.test(replaceOpenId)) {
+        const prev = ctx.catalog.getOpenQuote(replaceOpenId);
+        if (prev && prev.status === "open" && prev.seriesId === series.seriesId && prev.userPk === userPk && prev.callerKey === callerKey) {
+          ctx.catalog.markOpenQuote(prev.quoteId, "expired");
+        }
+      }
       if (ctx.catalog.countCallerOpenQuotes(callerKey, now) >= maxOpenPerCaller) {
         return { status: 429, body: { error: "too many open quotes" } };
       }
@@ -983,6 +990,13 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       }
 
       ctx.catalog.expireStaleQuotes(now);
+      const replaceExitId = typeof body.replace_quote_id === "string" ? body.replace_quote_id.trim().toLowerCase() : "";
+      if (HEX64.test(replaceExitId)) {
+        const prev = ctx.catalog.getExitQuote(replaceExitId);
+        if (prev && prev.status === "open" && prev.seriesId === series.seriesId && prev.userPk === userPk && prev.callerKey === callerKey) {
+          ctx.catalog.markExitQuote(prev.quoteId, "expired");
+        }
+      }
       if (ctx.catalog.countCallerExitQuotes(callerKey, now) >= maxOpenPerCaller) {
         return { status: 429, body: { error: "too many open quotes" } };
       }

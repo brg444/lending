@@ -460,18 +460,22 @@ export class NclDeskRunner {
     for (const series of allSeries) {
       const deskCoins = await this.deps.listDeskCoins();
       const longCoins = deskCoins.filter(
-        (c) => c.assets?.length === 1 && c.assets[0]!.assetId === series.longAssetId && c.assets[0]!.amount > 0n,
+        (c) => coinAssetAmount(c, series.longAssetId) > 0n && coinAssetAmount(c, series.shortAssetId) === 0n,
       );
       const shortCoins = deskCoins.filter(
-        (c) => c.assets?.length === 1 && c.assets[0]!.assetId === series.shortAssetId && c.assets[0]!.amount > 0n,
+        (c) => coinAssetAmount(c, series.shortAssetId) > 0n && coinAssetAmount(c, series.longAssetId) === 0n,
       );
       if (longCoins.length === 0 || shortCoins.length === 0) continue;
 
-      const longCoin = longCoins.reduce((best, c) => (c.assets![0]!.amount > best.assets![0]!.amount ? c : best));
-      const shortCoin = shortCoins.reduce((best, c) => (c.assets![0]!.amount > best.assets![0]!.amount ? c : best));
-      const pairQty = longCoin.assets![0]!.amount < shortCoin.assets![0]!.amount
-        ? longCoin.assets![0]!.amount
-        : shortCoin.assets![0]!.amount;
+      const longCoin = longCoins.reduce((best, c) =>
+        coinAssetAmount(c, series.longAssetId) > coinAssetAmount(best, series.longAssetId) ? c : best,
+      );
+      const shortCoin = shortCoins.reduce((best, c) =>
+        coinAssetAmount(c, series.shortAssetId) > coinAssetAmount(best, series.shortAssetId) ? c : best,
+      );
+      const longAmt = coinAssetAmount(longCoin, series.longAssetId);
+      const shortAmt = coinAssetAmount(shortCoin, series.shortAssetId);
+      const pairQty = longAmt < shortAmt ? longAmt : shortAmt;
       if (pairQty <= DUST_SATS) continue;
 
       const vaultCoins = (await this.deps.listScriptCoins(series.vaultPkScriptHex))
@@ -483,14 +487,23 @@ export class NclDeskRunner {
       const burnQty = pairQty <= BigInt(vaultCoin.value) ? pairQty : BigInt(vaultCoin.value);
       if (burnQty <= DUST_SATS) continue;
 
+      const passthroughAssets: { tokenSpendIndex: number; assetId: string; amount: bigint }[] = [];
+      for (const [idx, coin] of [longCoin, shortCoin].entries()) {
+        for (const a of coin.assets ?? []) {
+          if (a.assetId === series.longAssetId || a.assetId === series.shortAssetId) continue;
+          if (a.amount > 0n) passthroughAssets.push({ tokenSpendIndex: idx, assetId: a.assetId, amount: a.amount });
+        }
+      }
+
       try {
         const bound = this.boundSeries(series);
         const built = buildNclVaultBurn({
           series: bound,
           vaultCoin,
           tokenSpends: [this.deps.toDeskSignedSpend(longCoin), this.deps.toDeskSignedSpend(shortCoin)],
-          longInputs: [{ tokenSpendIndex: 0, amount: longCoin.assets![0]!.amount }],
-          shortInputs: [{ tokenSpendIndex: 1, amount: shortCoin.assets![0]!.amount }],
+          longInputs: [{ tokenSpendIndex: 0, amount: longAmt }],
+          shortInputs: [{ tokenSpendIndex: 1, amount: shortAmt }],
+          ...(passthroughAssets.length > 0 ? { passthroughAssets } : {}),
           burnQty,
           recipientPkScript: this.deps.deskPkScript,
           tokenChangePkScript: this.deps.deskPkScript,
