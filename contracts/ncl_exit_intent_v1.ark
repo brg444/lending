@@ -1,0 +1,66 @@
+pragma arkade ^0.1.0;
+
+import "./ncl_payoffs.ark";
+
+// Atomic early-exit intent for Non-Callable Loans (NCL V1).
+//
+// Supports BOTH early-exit rails in a single zero-counterparty-risk v3 Arkade transaction:
+//   1. Cashless Early Settle:
+//        User locks `q` Long tokens (+ `locked` carrier/change sats) with `minBtcOut = netBtc`.
+//        Winning MM delivers `>= minBtcOut + locked` pure BTC to `userScript` at outputs[0] and takes the `q` Long tokens.
+//   2. Atomic USD Early Repayment:
+//        User locks `q` Long tokens + `repayUsd` Arkade USD tokens (+ `locked` sats) with `minBtcOut = q` (full BTC Notional).
+//        Winning MM delivers `>= q + locked` pure BTC to `userScript` at outputs[0] and takes the `q` Long + `repayUsd` USD tokens.
+//
+// Including `tx.input.current.value` in outputs[0].value guarantees the MM can never pocket
+// excess sats (e.g. carrier sats or opening overpay change) sitting on the user's Long token VTXO.
+//
+// If unfilled by `deadline`, cancel / cancelAuto / cancelCltv use OP_TUNNEL to refund 100% of carrier sats,
+// 100% of Long tokens, and 100% of any USD repayment tokens atomically back to `userScript`.
+contract NclExitIntentV1(
+  pubkey userPk,
+  ScriptPubKey userScript,
+  int minBtcOut,
+  int deadline,
+  int exit
+) {
+  @allow(unsigned-spend-path, "permissionless atomic early exit delivering pure BTC >= minBtcOut + locked sats to userScript before deadline")
+  function finalize() {
+    require(this.activeInputIndex == 0, "exit intent is input 0");
+    require(tx.version == 3, "v3 tx");
+    require(minBtcOut > NclPayoffs.DUST && minBtcOut <= NclPayoffs.Q_MAX, "minBtcOut");
+    require(!checkTime(deadline), "expired");
+    require(tx.outputs[0].script == userScript, "user script");
+    require(tx.outputs[0].value >= minBtcOut + tx.input.current.value, "btc payout and locked sats");
+    require(tx.outputs[0].assets.length == 0, "btc payout pure btc");
+  }
+
+  @allow(output-value-unchecked, "OP_TUNNEL({ value: true, assets: true }) preserves exact input value and assets")
+  private function refundToUser() {
+    require(tx.numInputs == 1, "one input");
+    require(tx.version == 3, "v3 tx");
+    require(checkTime(deadline), "open");
+    require(tx.outputs[0].script == userScript, "user");
+    require(this.tunnel(0, { script: false, value: true, assets: true }), "refund tunnel");
+  }
+
+  @allow(unsigned-spend-path, "permissionless wall-clock refund after deadline returns full sats, Long tokens, and any USD tokens to userScript")
+  function cancel() {
+    refundToUser();
+  }
+
+  @allow(unsigned-spend-path, "permissionless CLTV refund for executord after deadline returns full sats, Long tokens, and any USD tokens to userScript")
+  function cancelAuto() {
+    refundToUser();
+  }
+
+  function cancelCltv(signature opSig) tapscript {
+    require(after(deadline));
+    require(checkSig(opSig, tweak(operator, cancelAuto)));
+  }
+
+  function unilateral(signature userSig) tapscript {
+    require(older(exit));
+    require(checkSig(userSig, userPk));
+  }
+}

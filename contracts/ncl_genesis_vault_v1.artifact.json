@@ -1,0 +1,121 @@
+{
+  "formatVersion": 1,
+  "contractName": "NclGenesisVaultV1",
+  "constructorInputs": [
+    {
+      "name": "publisherPk",
+      "type": "pubkey"
+    },
+    {
+      "name": "exit",
+      "type": "int"
+    }
+  ],
+  "functions": [
+    {
+      "name": "bind",
+      "arkade": {
+        "inputs": [
+          {
+            "name": "mintScript",
+            "type": "ScriptPubKey"
+          },
+          {
+            "name": "sig",
+            "type": "signature"
+          }
+        ],
+        "asm": [
+          "OP_INSPECTNUMINPUTS",
+          "1",
+          "OP_NUMEQUALVERIFY",
+          "OP_INSPECTVERSION",
+          "3",
+          "OP_NUMEQUALVERIFY",
+          "0",
+          "OP_INSPECTINASSETCOUNT",
+          "1",
+          "OP_NUMEQUALVERIFY",
+          "OP_INSPECTNUMASSETGROUPS",
+          "1",
+          "OP_NUMEQUALVERIFY",
+          "0",
+          "OP_INSPECTOUTPUTSCRIPTPUBKEY",
+          "OP_SWAP",
+          "OP_2SWAP",
+          "OP_ROT",
+          "OP_EQUALVERIFY",
+          "OP_NUMEQUALVERIFY",
+          "0",
+          "6",
+          "0",
+          "OP_TUNNEL",
+          "OP_VERIFY",
+          "<publisherPk>",
+          "OP_CHECKSIG"
+        ]
+      },
+      "leaves": [
+        {
+          "name": "bind",
+          "witness": [
+            {
+              "name": "serverSig",
+              "type": "signature",
+              "encoding": "schnorr-64",
+              "injected": true
+            },
+            {
+              "name": "emulatorSig",
+              "type": "signature",
+              "encoding": "schnorr-64",
+              "injected": true
+            }
+          ],
+          "asm": [
+            "<SERVER_KEY>",
+            "OP_CHECKSIGVERIFY",
+            "<EMULATOR_KEY:bind>",
+            "OP_CHECKSIG"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "unilateral",
+      "leaves": [
+        {
+          "name": "unilateral",
+          "witness": [
+            {
+              "name": "sig",
+              "type": "signature",
+              "encoding": "schnorr-64"
+            }
+          ],
+          "asm": [
+            "<exit>",
+            "OP_CHECKSEQUENCEVERIFY",
+            "OP_DROP",
+            "<publisherPk>",
+            "OP_CHECKSIG"
+          ]
+        }
+      ]
+    }
+  ],
+  "source": {
+    "entry": "ncl_genesis_vault_v1.ark",
+    "files": {
+      "ncl_genesis_vault_v1.ark": "pragma arkade ^0.1.0;\n\n// One-shot genesis staging covenant for Non-Callable Loan (NCL V1) series (inspired by Arkade-Heroes GenesisVault).\n//\n// Because NclMintV1 embeds (longAsset, shortAsset) whose AssetIds depend on the genesis txid,\n// the genesis tx cannot pay controlAsset directly to NclMintV1. Instead, genesis locks each\n// controlAsset lane into NclGenesisVaultV1(publisherPk, exit).\n//\n// What this covenant enforces:\n//   `bind(mintScript, sig)` transfers the single controlAsset carrier whole to the publisher-signed\n//   destination while forbidding any other asset group in that transaction (so the bind tx itself\n//   cannot reissue Long or Short tokens).\n//\n// What callers MUST verify via `verifyNclSeriesGenesis` / live indexer audit:\n//   Because `mintScript` is passed as a witness argument (not fixed in the genesis script), every\n//   wallet and market maker MUST verify against arkd/indexer that:\n//     1. Every genesis controlAsset lane was bound specifically to the series's derived `NclMintV1`,\n//     2. The 1-unit genesis Long and Short placeholders were burned, and\n//     3. Every currently unspent controlAsset VTXO sits exclusively at `NclMintV1`.\ncontract NclGenesisVaultV1(\n  pubkey publisherPk,\n  int exit\n) {\n  @allow(output-value-unchecked, \"OP_TUNNEL({ value: true, assets: true }) preserves exact carrier sats and controlAsset\")\n  function bind(ScriptPubKey mintScript, signature sig) {\n    require(tx.numInputs == 1, \"vault only\");\n    require(tx.version == 3, \"v3 tx\");\n    require(tx.inputs[0].assets.length == 1, \"single control asset\");\n    require(tx.assetGroups.length == 1, \"no other asset groups\");\n    require(tx.outputs[0].script == mintScript, \"to mint lane\");\n    require(this.tunnel(0, { script: false, value: true, assets: true }), \"preserve value and control asset\");\n    require(checkSig(sig, publisherPk), \"publisher\");\n  }\n\n  function unilateral(signature sig) tapscript {\n    require(older(exit));\n    require(checkSig(sig, publisherPk));\n  }\n}\n"
+    }
+  },
+  "compiler": {
+    "name": "arkadec",
+    "version": "0.1.0",
+    "options": {
+      "optimize": true
+    }
+  },
+  "fingerprint": "sha256:456647de2a460202abcbd7f8e6af2e0f238c4a0e498746fc95894cb94a4fe907"
+}

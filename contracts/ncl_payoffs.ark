@@ -1,0 +1,68 @@
+pragma arkade ^0.1.0;
+
+// Shared payoff math for Non-Callable BTC-Backed Loans (NCL V1).
+//
+// Each fungible NCL series is defined by (strike1, strike2, expiry):
+//   - strike1: Repayment strike K1 in USD cents per BTC (required, 1 <= strike1 <= PRICE_MAX)
+//   - strike2: Optional cap strike K2 in USD cents per BTC (0 = uncapped, or strike1 < strike2 <= PRICE_MAX)
+//   - 1 Long token + 1 Short token = 1 satoshi of BTC notional (100,000,000 units = 1 BTC)
+//
+// Solvency invariant (floor-both-sides for a single canonical settlement price `st`):
+//   Both longPayoff and shortPayoff truncate toward zero via integer division so that for ANY
+//   single settlement price `st` (enforced via 2-of-3 non-equivocating oracle quorum on DIA prints)
+//   and every arbitrary token partition q1 + ... + qn = Q, m1 + ... + mk = Q:
+//     sum(longPayoff(st, qi)) + sum(shortPayoff(st, mj)) <= Q.
+//   Splitting tokens into small redemptions can never drain the pooled vault.
+library NclPayoffs {
+  const int DUST = 330;
+  const int MIN_MINT = 10000; // 10,000 sats minimum mint / loan collateral (matches V4 COLLATERAL_MIN, curbs lane spam)
+  const int PRICE_MAX = 1000000000; // $10,000,000.00 / BTC in USD cents
+  const int Q_MAX = 1000000000; // 10 BTC (10^9 sats) max per single mint/burn/redeem; Q_MAX * PRICE_MAX = 10^18 < int64 max
+
+  function validateSeriesParams(int strike1, int strike2) {
+    require(strike1 > 0 && strike1 <= PRICE_MAX, "strike1");
+    require(strike2 == 0 || (strike2 > strike1 && strike2 <= PRICE_MAX), "strike2");
+  }
+
+  // Long side payoff at maturity for `q` Long token units (1 unit = 1 sat notional):
+  //   - st <= strike1:                  0
+  //   - strike1 < st <= strike2 (or 0): floor(q * (st - strike1) / st)
+  //   - strike2 > 0 && st > strike2:    floor(q * (strike2 - strike1) / st)
+  function longPayoff(int st, int strike1, int strike2, int q) int {
+    validateSeriesParams(strike1, strike2);
+    require(st > 0 && st <= PRICE_MAX, "price");
+    require(q > 0 && q <= Q_MAX, "qty");
+
+    int pay = 0;
+    if (st > strike1) {
+      int capped = st;
+      if (strike2 > 0 && st > strike2) {
+        capped = strike2;
+      }
+      pay = (q * (capped - strike1)) / st;
+    }
+    require(pay >= 0 && pay <= q, "long bounds");
+    return pay;
+  }
+
+  // Short side payoff at maturity for `q` Short token units (1 unit = 1 sat notional):
+  //   - st <= strike1:                  q
+  //   - strike1 < st <= strike2 (or 0): floor(q * strike1 / st)
+  //   - strike2 > 0 && st > strike2:    floor(q * (st - strike2 + strike1) / st)
+  function shortPayoff(int st, int strike1, int strike2, int q) int {
+    validateSeriesParams(strike1, strike2);
+    require(st > 0 && st <= PRICE_MAX, "price");
+    require(q > 0 && q <= Q_MAX, "qty");
+
+    int pay = q;
+    if (st > strike1) {
+      if (strike2 == 0 || st <= strike2) {
+        pay = (q * strike1) / st;
+      } else {
+        pay = (q * (st - strike2 + strike1)) / st;
+      }
+    }
+    require(pay >= 0 && pay <= q, "short bounds");
+    return pay;
+  }
+}

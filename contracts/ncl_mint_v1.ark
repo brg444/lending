@@ -1,0 +1,75 @@
+pragma arkade ^0.1.0;
+
+import "./ncl_payoffs.ark";
+
+// Control-asset minting covenant for one fungible Non-Callable Loan (NCL V1) series.
+//
+// After series genesis locks all controlAsset lanes into NclGenesisVaultV1, each lane is bound
+// into NclMintV1 and the 1-unit genesis placeholders are burned. Verifiers check the genesis,
+// placeholder burn, lane binds, and live controlAsset holders against the arkd indexer to confirm
+// every controlAsset unit sits exclusively at NclMintV1.
+//
+// Multiple carrier VTXOs (each holding 1 unit of controlAsset) act as parallel contention-free
+// mint lanes for the same series. Both `mint()` and `reboard()` pin the exact `controlAsset` ID
+// (`tx.inputs[i].assets.lookup(controlAsset) == 1`) before `OP_TUNNEL`, defeating decoy-packet
+// attacks even without external v2 intent packet validation.
+//
+// Note: emergencySweep is a long-delayed (>= 30d recommended) 2-of-2 L1 recovery tapleaf if arkd disappears.
+contract NclMintV1(
+  AssetId controlAsset,
+  AssetId longAsset,
+  AssetId shortAsset,
+  ScriptPubKey vaultScript,
+  int expiry,
+  pubkey backupPkA,
+  pubkey backupPkB,
+  int emergencyDelay
+) {
+  @allow(unsigned-spend-path, "permissionless 1:1 minting of Long and Short tokens backed by pure BTC locked in NclVaultV1")
+  function mint() {
+    require(this.activeInputIndex == 0, "mint is input 0");
+    require(tx.version == 3, "v3 tx");
+    require(!checkTime(expiry), "series expired");
+    require(longAsset != shortAsset, "distinct long/short");
+    require(controlAsset != longAsset && controlAsset != shortAsset, "distinct control asset");
+    require(vaultScript != tx.inputs[0].script, "vault aliases mint");
+
+    // Preserve the exact controlAsset carrier VTXO (same NclMintV1 script, same sats, exact 1 unit of controlAsset).
+    require(tx.inputs[0].assets.length == 1, "single asset on lane");
+    require(tx.inputs[0].assets.lookup(controlAsset) == 1, "control asset present");
+    require(this.tunnel(0), "preserve mint carrier");
+
+    // Enforce exact 1:1 net issuance of Long and Short tokens above MIN_MINT (curbs dust lane spam).
+    let lg = tx.assetGroups.lookup(longAsset);
+    let sg = tx.assetGroups.lookup(shortAsset);
+    int minted = lg.delta;
+    require(minted >= NclPayoffs.MIN_MINT, "mint below minimum");
+    require(minted <= NclPayoffs.Q_MAX, "mint exceeds Q_MAX");
+    require(sg.delta == minted, "unbalanced mint");
+
+    // Lock exact `minted` sats of pure BTC (0 assets) into NclVaultV1 at output 1.
+    require(tx.outputs[1].script == vaultScript, "vault script");
+    require(tx.outputs[1].value == minted, "vault value");
+    require(tx.outputs[1].assets.length == 0, "vault must hold zero assets");
+  }
+
+  @allow(unsigned-spend-path, "permissionless batch reboard preserving mint script, carrier sats, and exact control asset")
+  function reboard() {
+    require(tx.version == 2, "intent only");
+    bytes intentType = tx.intent.field(bytes("type"));
+    require(intentType == bytes("register") || intentType == bytes("delete"), "intent type");
+    if (intentType == bytes("register")) {
+      require(tx.intent.field(bytes("onchain_output_indexes")) == bytes("[]"), "onchain output");
+    }
+    require(this.activeInputIndex >= 1, "intent input");
+    // Pin exact controlAsset on this input so neither missing packets nor decoy junk packets can bypass OP_TUNNEL.
+    require(tx.inputs[this.activeInputIndex].assets.length == 1, "single asset on lane");
+    require(tx.inputs[this.activeInputIndex].assets.lookup(controlAsset) == 1, "control asset present");
+    require(this.tunnel(this.activeInputIndex - 1), "same position");
+  }
+
+  function emergencySweep(signature sigA, signature sigB) tapscript {
+    require(older(emergencyDelay));
+    require(checkMultisig([backupPkA, backupPkB], [sigA, sigB]));
+  }
+}

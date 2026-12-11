@@ -1,0 +1,188 @@
+pragma arkade ^0.1.0;
+
+import "./dia_csfs.ark";
+import "./ncl_payoffs.ark";
+
+// Pooled BTC collateral vault for one fungible Non-Callable Loan (NCL V1) series.
+//
+// All loans sharing (strike1, strike2, expiry) lock pure BTC into this single P2TR script.
+// Every satoshi locked is backed 1:1 by 1 unit of longAsset + 1 unit of shortAsset minted
+// exclusively through NclMintV1.
+//
+// Maturity fixing security (2-of-3 canonical quorum over DIA Lasernet EIP-712 prints):
+//   Both redeemLong and redeemShort require:
+//     1. A pinned DIA Lasernet EIP-712 BTC/USD price print inside [expiry, expiry + 60], AND
+//     2. Two distinct canonical fixing signatures from {oraclePk, oracleB, oracleC} over the
+//        exact same (expiry, st, time) tuple.
+//   By 2-of-3 quorum intersection, as long as at most one oracle is offline or Byzantine,
+//   honest oracles agree on the same valid DIA print (co-signing an already-published valid peer
+//   fixing rather than picking independently), and no honest oracle equivocates on an expiry,
+//   at most ONE canonical `st` can ever settle this series — preventing cross-fixing cherry-picking.
+//
+// Spend paths:
+//   - burn()           Anytime (pre- or post-expiry, oracle-free): burn equal Long + Short -> release exact BTC.
+//   - redeemLong()     Post-expiry via DIA + 2-of-3 oracle quorum: burn Long -> pro-rata Long BTC share.
+//   - redeemShort()    Post-expiry via DIA + 2-of-3 oracle quorum: burn Short -> pro-rata Short BTC share.
+//   - merge()          Permissionless 2-to-1 vault consolidation (pure BTC, zero assets).
+//   - reboard()        Permissionless batch intent renewal (tx.version == 2) preserving script, value, and zero assets.
+//   - emergencySweep() L1 2-of-2 CSV emergency recovery tapleaf after emergencyDelay (>= 30d recommended)
+//                      signed by two independent custody keys (backupPkA + backupPkB).
+//                      Note: this is a long-delayed 2-of-2 L1 emergency recovery assumption if arkd disappears.
+contract NclVaultV1(
+  int strike1,
+  int strike2,
+  int expiry,
+  AssetId longAsset,
+  AssetId shortAsset,
+  pubkey oraclePk,
+  pubkey oracleB,
+  pubkey oracleC,
+  pubkey backupPkA,
+  pubkey backupPkB,
+  int emergencyDelay
+) {
+  @allow(output-script-unchecked, "OP_TUNNEL({ script: true, assets: true }) pins outputs[0].script to NclVaultV1")
+  private function enforceVaultRemainder(int payout) {
+    require(payout > 0, "zero payoff");
+    int locked = tx.input.current.value;
+    require(locked >= payout, "vault underfunded");
+    int rem = locked - payout;
+    if (rem > 0) {
+      require(this.tunnel(0, { script: true, value: false, assets: true }), "vault change");
+      require(tx.outputs[0].value >= rem, "vault remainder");
+      require(tx.outputs[0].value >= NclPayoffs.DUST, "remainder dust");
+    }
+  }
+
+  private function verifyQuorumFixing(
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature sig,
+    int idx1,
+    signature sig1,
+    int idx2,
+    signature sig2
+  ) int {
+    require(oracleB != oraclePk && oracleC != oraclePk && oracleB != oracleC, "distinct oracles");
+    require(idx1 == 0 || idx1 == 1, "idx1");
+    require(idx2 == 1 || idx2 == 2, "idx2");
+    require(idx1 < idx2, "ordered quorum");
+
+    pubkey pk1 = oraclePk;
+    if (idx1 == 1) {
+      pk1 = oracleB;
+    }
+    pubkey pk2 = oracleB;
+    if (idx2 == 2) {
+      pk2 = oracleC;
+    }
+
+    int st = DiaCsfs.verifyFixing(expiry, pk1, price, time, nonce, intentExpiry, diaKey, sig, sig1);
+    let fixMsg = sha256(
+      bytes("BTCUSD-FIX") + bytes("fix") + int2bytes(expiry, 8) + int2bytes(st, 8) + int2bytes(time, 8)
+    );
+    require(checkSigFromStack(sig2, pk2, fixMsg), "oracle quorum 2");
+    return st;
+  }
+
+  @allow(unsigned-spend-path, "permissionless 1:1 burn of equal Long and Short tokens releases exact BTC collateral")
+  function burn() {
+    require(this.activeInputIndex == 0, "vault is input 0");
+    require(tx.version == 3, "v3 tx");
+    require(longAsset != shortAsset, "distinct assets");
+    NclPayoffs.validateSeriesParams(strike1, strike2);
+
+    let lg = tx.assetGroups.lookup(longAsset);
+    let sg = tx.assetGroups.lookup(shortAsset);
+    int ld = lg.delta;
+    int sd = sg.delta;
+    require(ld < 0, "must burn long");
+    require(sd == ld, "equal burn");
+
+    int burned = 0 - ld;
+    require(burned <= NclPayoffs.Q_MAX, "burn cap");
+    enforceVaultRemainder(burned);
+  }
+
+  @allow(unsigned-spend-path, "post-expiry Long redemption authorized by pinned DIA EIP-712 print and 2-of-3 oracle quorum")
+  function redeemLong(
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature sig,
+    int idx1,
+    signature sig1,
+    int idx2,
+    signature sig2
+  ) {
+    require(this.activeInputIndex == 0, "vault is input 0");
+    require(tx.version == 3, "v3 tx");
+    require(longAsset != shortAsset, "distinct assets");
+    int st = verifyQuorumFixing(price, time, nonce, intentExpiry, diaKey, sig, idx1, sig1, idx2, sig2);
+
+    let lg = tx.assetGroups.lookup(longAsset);
+    int ld = lg.delta;
+    require(ld < 0, "must burn long");
+    int burned = 0 - ld;
+    int payout = NclPayoffs.longPayoff(st, strike1, strike2, burned);
+    enforceVaultRemainder(payout);
+  }
+
+  @allow(unsigned-spend-path, "post-expiry Short redemption authorized by pinned DIA EIP-712 print and 2-of-3 oracle quorum")
+  function redeemShort(
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature sig,
+    int idx1,
+    signature sig1,
+    int idx2,
+    signature sig2
+  ) {
+    require(this.activeInputIndex == 0, "vault is input 0");
+    require(tx.version == 3, "v3 tx");
+    require(longAsset != shortAsset, "distinct assets");
+    int st = verifyQuorumFixing(price, time, nonce, intentExpiry, diaKey, sig, idx1, sig1, idx2, sig2);
+
+    let sg = tx.assetGroups.lookup(shortAsset);
+    int sd = sg.delta;
+    require(sd < 0, "must burn short");
+    int burned = 0 - sd;
+    int payout = NclPayoffs.shortPayoff(st, strike1, strike2, burned);
+    enforceVaultRemainder(payout);
+  }
+
+  @allow(unsigned-spend-path, "permissionless 2-to-1 vault consolidation preserving script, total value, and zero assets")
+  @allow(output-script-unchecked, "OP_TUNNEL({ script: true, assets: true }) pins outputs[0].script to NclVaultV1")
+  function merge() {
+    require(tx.version == 3, "v3 tx");
+    require(tx.numInputs == 2, "two inputs");
+    require(tx.inputs[0].script == tx.inputs[1].script, "same vault");
+    require(this.tunnel(0, { script: true, value: false, assets: true }), "merge tunnel");
+    require(tx.outputs[0].value >= tx.inputs[0].value + tx.inputs[1].value, "merge value");
+  }
+
+  @allow(unsigned-spend-path, "permissionless batch reboard preserving vault script, value, and zero assets")
+  function reboard() {
+    require(tx.version == 2, "intent only");
+    bytes intentType = tx.intent.field(bytes("type"));
+    require(intentType == bytes("register") || intentType == bytes("delete"), "intent type");
+    if (intentType == bytes("register")) {
+      require(tx.intent.field(bytes("onchain_output_indexes")) == bytes("[]"), "onchain output");
+    }
+    require(this.activeInputIndex >= 1, "intent input");
+    require(this.tunnel(this.activeInputIndex - 1), "same position");
+  }
+
+  function emergencySweep(signature sigA, signature sigB) tapscript {
+    require(older(emergencyDelay));
+    require(checkMultisig([backupPkA, backupPkB], [sigA, sigB]));
+  }
+}
