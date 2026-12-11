@@ -1332,3 +1332,223 @@ test("NCL admin auth split, console proxy CORS policy, and accepting_opens pause
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("NCL quote event log, net exposure cap release after exit, Rail B USD reservation, and admin quotes/exposure APIs", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ncl-events-exposure-"));
+  const catalog = await openNclCatalog(dir);
+  try {
+    const nowSec = 1_800_000_000;
+    const expiry = BigInt(nowSec + 105 * 86_400);
+    const strike1 = 2_340_000n;
+    const strike2 = 8_000_000n;
+    const usdAssetId = "2c8d2405312a3acaefcbd5d9a996cdb0baaeb6b8f9d4b7a3545dcefb7ced94200000";
+    const genVault = bindNclGenesisVault({
+      publisherPk: PUBLISHER_PK,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+    });
+
+    // Verify indicative pricing clamps deep-capped series to non-negative APR
+    const deepCapped = priceNclSeriesIndicative(
+      { strike1: 1_800_000n, strike2: 6_000_000n, expiry: BigInt(nowSec + 195 * 86_400) },
+      { spotCents: 5_000_000, vol: 0.7, limitVol: 0.85, fundingRate: 0.02, financingSpreadBps: 25, extrinsicSpreadBps: 150, nowSec },
+    );
+    assert.ok(deepCapped !== null);
+    assert.ok(deepCapped.advanceCentsPerBtc <= 1_800_000n);
+    assert.ok(deepCapped.simpleApr >= 0);
+
+    let liveShortSats = 0n;
+    let liveLongSats = 0n;
+    let liveVaultSats = 0n;
+    let usdFloatUnits = 150_000n; // $1,500.00 (2 decimals)
+    let seriesId = "";
+
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "mm-exp",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      usdAssetId,
+      usdDecimals: 2,
+      fundingRate: 0.02,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.55,
+      minTenorS: 300,
+      maxLoanCents: 150_000n, // $1,500
+      seriesExposureCapSats: 2_500_000n, // fits one $1,000 advance (~2.15M sats at $46,458), not two!
+      totalExposureCapSats: 5_000_000n,
+      limiter: new RfqLimiter({ maxPerClient: 100, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => false,
+      getOracle: () => ({ pubkey: bytesToHex(ORACLE_A), keyMismatch: false, spot: { cents: 4_645_800n, time: nowSec } }),
+      fetchSpot: async () => ({ cents: 4_645_800n, sources: ["Coinbase", "Kraken"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => 50_000_000n,
+      getDeskUsdFloatUnits: async () => usdFloatUnits,
+      getAllSeriesInventory: async () =>
+        new Map(seriesId ? [[seriesId, { deskShortSats: liveShortSats, deskLongSats: liveLongSats, vaultTotalSats: liveVaultSats }]] : []),
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+    });
+
+    const reg = await handler(makeReq("POST", "/v1/ncl/admin/series", {
+      adminRole: "write",
+      body: {
+        strike1: strike1.toString(),
+        strike2: strike2.toString(),
+        expiry: Number(expiry),
+        genesis_txid: "99".repeat(32),
+        placeholder_burn_txid: BURN_TXID,
+        bind_txids: [BIND_TXID_0],
+        genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+        oracle_pk: bytesToHex(ORACLE_A),
+        oracle_b: bytesToHex(ORACLE_B),
+        oracle_c: bytesToHex(ORACLE_C),
+        backup_pk_a: bytesToHex(BACKUP_A),
+        backup_pk_b: bytesToHex(BACKUP_B),
+      },
+    }));
+    assert.equal(reg?.status, 201);
+    seriesId = String((reg!.body as { series_id: string }).series_id);
+
+    // 1. Preview + refusal (> maxLoanCents) recorded into ncl_quote_events
+    const prev = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "100000", payout_rail: "usd", preview: true },
+    }));
+    assert.equal(prev?.status, 200);
+    const overMax = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "200000", payout_rail: "usd", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(overMax?.status, 400);
+
+    // 2. Rail B USD reservation prevents over-allocating $1,500 USD float across two $1,000 firm quotes
+    const q1 = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "100000", payout_rail: "usd", user_pk: USER_PK_HEX },
+      callerKey: "caller-a",
+    }));
+    assert.equal(q1?.status, 200);
+    const q1Id = String((q1!.body as { quote_id: string }).quote_id);
+    const q1Row = catalog.getOpenQuote(q1Id)!;
+
+    // Second $1,000 Rail B quote must be rejected: first hits exposure or USD float short (raise strike cap? wait: $1k is ~2.15M sats, so let's test $600 Rail B against $500 free USD!)
+    const q2UsdShort = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "60000", payout_rail: "usd", user_pk: USER_PK_HEX },
+      callerKey: "caller-b",
+    }));
+    // Pending $1,000 (~2.15M sats) + $600 (~1.29M sats) > 2.5M strike cap => 503 exposure; verify $100 quote with $1,050 float hits float short
+    assert.equal(q2UsdShort?.status, 503);
+    usdFloatUnits = 105_000n; // $1,050 total, $1,000 reserved -> only $50 free!
+    const q2SmallUsdShort = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "10000", payout_rail: "usd", user_pk: USER_PK_HEX }, // $100 (~215k sats, fits cap!)
+      callerKey: "caller-b",
+    }));
+    assert.equal(q2SmallUsdShort?.status, 503);
+    assert.equal((q2SmallUsdShort!.body as { error: string }).error, "float short");
+    usdFloatUnits = 500_000n;
+
+    // 3. Mark q1 filled and reflect live Short balance on indexer
+    catalog.markOpenQuote(q1Id, "filled", "aa".repeat(32));
+    catalog.markQuoteEventOutcome(q1Id, "filled", "aa".repeat(32));
+    catalog.recordQuoteEvent({
+      occurredAt: nowSec + 1,
+      eventType: "filled",
+      quoteId: q1Id,
+      seriesId,
+      symbol: catalog.getSeries(seriesId)!.symbol,
+      railOrMode: "usd",
+      loanAmountCents: q1Row.loanAmountCents,
+      btcNotionalSats: q1Row.btcNotionalSats,
+      payoutAmount: q1Row.payoutAmount,
+      outcome: "filled",
+      fillTxid: "aa".repeat(32),
+    });
+    liveShortSats = BigInt(q1Row.btcNotionalSats);
+    liveVaultSats = liveShortSats;
+
+    // Exposure cap blocks a second $1,000 open while liveShortSats is held
+    const blockedByCap = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "100000", payout_rail: "usd", user_pk: USER_PK_HEX },
+      callerKey: "caller-c",
+    }));
+    assert.equal(blockedByCap?.status, 503);
+    assert.equal((blockedByCap!.body as { error: string }).error, "exposure");
+
+    // Check GET /v1/ncl/admin/exposure (read token allowed; unauthenticated refused)
+    const expUnauth = await handler(makeReq("GET", "/v1/ncl/admin/exposure"));
+    assert.equal(expUnauth?.status, 401);
+    const expRes = await handler(makeReq("GET", "/v1/ncl/admin/exposure", { adminRole: "read" }));
+    assert.equal(expRes?.status, 200);
+    const expBody = expRes!.body as {
+      totals: { live_short_sats: string; net_usd_advanced_cents: string; owed_at_maturity_cents: string };
+      series: Array<{
+        series_id: string;
+        live_short_sats: string;
+        net_usd_advanced_cents: string;
+        breakeven_usd_cents: string | null;
+        maturity_btc_at_spot_sats: string | null;
+        ledger_drift_sats: string;
+      }>;
+    };
+    assert.equal(expBody.series.length, 1);
+    assert.equal(expBody.series[0]!.live_short_sats, q1Row.btcNotionalSats);
+    assert.equal(expBody.series[0]!.net_usd_advanced_cents, "100000");
+    assert.equal(expBody.series[0]!.ledger_drift_sats, "0");
+    assert.ok(BigInt(expBody.series[0]!.breakeven_usd_cents!) > 2_000_000n);
+    assert.ok(BigInt(expBody.series[0]!.maturity_btc_at_spot_sats!) > 0n);
+
+    // 4. Exit + burn drops live net Short to 0 -> exposure cap immediately opens back up!
+    const exitQ = await handler(makeReq("POST", "/v1/ncl/exit/quote", {
+      body: { series_id: seriesId, mode: "cashless", btc_notional_sats: q1Row.btcNotionalSats, user_pk: USER_PK_HEX },
+    }));
+    assert.equal(exitQ?.status, 200);
+    const exitId = String((exitQ!.body as { quote_id: string }).quote_id);
+    catalog.markExitQuote(exitId, "filled", "bb".repeat(32));
+    liveShortSats = 0n;
+    liveVaultSats = 0n;
+
+    const reopened = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "100000", payout_rail: "usd", user_pk: USER_PK_HEX },
+      callerKey: "caller-d",
+    }));
+    assert.equal(reopened?.status, 200);
+
+    // 5. GET /v1/ncl/admin/quotes returns summary + filtered stream + pagination
+    const quotesRes = await handler(makeReq("GET", "/v1/ncl/admin/quotes?limit=3", { adminRole: "read" }));
+    assert.equal(quotesRes?.status, 200);
+    const qBody = quotesRes!.body as {
+      summary_24h: { previews: number; firm: number; filled: number; exits_firm: number; refused: number; refused_by_reason: Record<string, number> };
+      events: Array<{ id: number; event_type: string }>;
+      next_before_id: number | null;
+    };
+    assert.equal(qBody.summary_24h.previews, 1);
+    assert.equal(qBody.summary_24h.firm, 2);
+    assert.equal(qBody.summary_24h.filled, 1);
+    assert.equal(qBody.summary_24h.exits_firm, 1);
+    assert.equal(qBody.summary_24h.refused, 4);
+    assert.equal(qBody.summary_24h.refused_by_reason["max loan"], 1);
+    assert.equal(qBody.summary_24h.refused_by_reason["float short"], 1);
+    assert.equal(qBody.summary_24h.refused_by_reason["exposure"], 2);
+    assert.equal(qBody.events.length, 3);
+    assert.ok(qBody.next_before_id !== null);
+
+    const page2 = await handler(makeReq("GET", `/v1/ncl/admin/quotes?limit=3&before_id=${qBody.next_before_id}`, { adminRole: "read" }));
+    assert.equal(page2?.status, 200);
+    const page2Ids = (page2!.body as { events: Array<{ id: number }> }).events.map((e) => e.id);
+    assert.ok(page2Ids.every((id) => id < qBody.next_before_id!));
+
+    // Pruning old events clears expired events without deleting open quotes
+    const pruned = catalog.pruneQuoteEvents(nowSec + 40 * 86_400, 30 * 86_400);
+    assert.ok(pruned > 0);
+    assert.ok(catalog.getOpenQuote(q1Id) !== null);
+  } finally {
+    catalog.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

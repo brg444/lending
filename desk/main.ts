@@ -65,7 +65,7 @@ import { finalizeDeskSpends, pendingOutpoints, settleEmulatorTx } from "./finali
 import { adverseOptionSpotAndFair, coinOutlives, optionFillAllowed, optionSpot } from "./guards.ts";
 import { maintainDeskCoins } from "./maintain.ts";
 import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
-import { createNclApiHandler } from "./ncl-handler.ts";
+import { createNclApiHandler, type NclSeriesInventory } from "./ncl-handler.ts";
 import {
   NCL_DEFAULT_RENEWAL_WINDOW_S,
   NclDeskRunner,
@@ -905,6 +905,75 @@ function normalizeCoinExpiry(expiresAt: unknown, batchExpiry?: number): number |
   return undefined;
 }
 
+type IndexedVtxoMeta = {
+  txid: string;
+  vout: number;
+  outpointKey: string;
+  script: string;
+  value: bigint;
+  createdAt?: number;
+  expiresAt?: number;
+  assets: { assetId: string; amount: bigint }[];
+};
+
+async function listIndexedVtxosMeta(scripts: readonly string[]): Promise<IndexedVtxoMeta[]> {
+  if (scripts.length === 0) return [];
+  const page = await indexer.getVtxos({ scripts: [...scripts], spendableOnly: true });
+  const out: IndexedVtxoMeta[] = [];
+  for (const c of page.vtxos ?? []) {
+    if (c.isSpent || c.spentBy || c.isUnrolled) continue;
+    const rawCreated = (c as { createdAt?: unknown }).createdAt;
+    out.push({
+      txid: c.txid,
+      vout: c.vout,
+      outpointKey: `${c.txid}:${c.vout}`,
+      script: String((c as { script?: unknown }).script ?? "").toLowerCase(),
+      value: BigInt(c.value),
+      createdAt: normalizeCoinExpiry(rawCreated),
+      expiresAt: normalizeCoinExpiry(c.expiresAt),
+      assets: (c.assets ?? []).map((a) => ({ assetId: a.assetId.toLowerCase(), amount: BigInt(a.amount) })),
+    });
+  }
+  return out;
+}
+
+let cachedSeriesInventory: { at: number; map: Map<string, NclSeriesInventory> } | null = null;
+async function loadAllNclSeriesInventory(force = false): Promise<Map<string, NclSeriesInventory>> {
+  const nowMs = Date.now();
+  if (!force && cachedSeriesInventory && nowMs - cachedSeriesInventory.at < 10_000) {
+    return cachedSeriesInventory.map;
+  }
+  const map = new Map<string, NclSeriesInventory>();
+  if (!nclCatalog) return map;
+  const allSeries = nclCatalog.listSeries();
+  if (allSeries.length === 0) return map;
+
+  const [deskVtxos, vaultVtxos] = await Promise.all([
+    listIndexedVtxosMeta([deskScriptHex]),
+    listIndexedVtxosMeta(allSeries.map((s) => s.vaultPkScriptHex)),
+  ]);
+  const deskAssetTotals = new Map<string, bigint>();
+  for (const v of deskVtxos) {
+    for (const a of v.assets) {
+      deskAssetTotals.set(a.assetId, (deskAssetTotals.get(a.assetId) ?? 0n) + a.amount);
+    }
+  }
+  const vaultByScript = new Map<string, bigint>();
+  for (const v of vaultVtxos) {
+    if (v.assets.length > 0) continue;
+    vaultByScript.set(v.script, (vaultByScript.get(v.script) ?? 0n) + v.value);
+  }
+  for (const s of allSeries) {
+    map.set(s.seriesId, {
+      deskShortSats: deskAssetTotals.get(s.shortAssetId.toLowerCase()) ?? 0n,
+      deskLongSats: deskAssetTotals.get(s.longAssetId.toLowerCase()) ?? 0n,
+      vaultTotalSats: vaultByScript.get(s.vaultPkScriptHex.toLowerCase()) ?? 0n,
+    });
+  }
+  cachedSeriesInventory = { at: nowMs, map };
+  return map;
+}
+
 async function listIndexedNclCoins(pkScriptHex: string): Promise<NclIndexedCoin[]> {
   const page = await indexer.getVtxos({ scripts: [pkScriptHex], spendableOnly: true });
   const rawCoins = (page.vtxos ?? []).filter((c) => !c.isSpent && !c.spentBy && !c.isUnrolled);
@@ -1019,6 +1088,7 @@ const handleNclApi = nclCatalog
       minMintSats: collateralMin,
       maxCollateralSats: collateralMax,
       seriesExposureCapSats: caps.perStrike,
+      totalExposureCapSats: caps.total,
       exitDelayS: netProfile.exit,
       limiter: httpLimiter,
       isDraining: () => draining,
@@ -1044,14 +1114,16 @@ const handleNclApi = nclCatalog
       },
       getDeskUsdFloatUnits: nclUsdAssetId
         ? async () => {
-            const coins = await listIndexedNclCoins(deskScriptHex);
+            const coins = await listIndexedVtxosMeta([deskScriptHex]);
+            const target = nclUsdAssetId.toLowerCase();
             return coins.reduce(
               (sum, c) =>
-                sum + (c.assets ?? []).filter((a) => a.assetId === nclUsdAssetId).reduce((s, a) => s + a.amount, 0n),
+                sum + c.assets.filter((a) => a.assetId === target).reduce((s, a) => s + a.amount, 0n),
               0n,
             );
           }
         : undefined,
+      getAllSeriesInventory: () => loadAllNclSeriesInventory(),
       verifySeriesLive: async (series) => {
         const audit = await verifyNclSeriesLive({
           indexer: {
@@ -1400,3 +1472,10 @@ scheduleDigest();
 console.log(`lending desk http://${host}:${port}/ (${netProfile.id})`);
 console.log(`desk pubkey  ${pubkey}`);
 console.log(`desk address ${address} (${balance} sats)`);
+
+const shutdownDesk = () => {
+  nclCatalog?.close();
+  process.exit(0);
+};
+process.on("SIGINT", shutdownDesk);
+process.on("SIGTERM", shutdownDesk);

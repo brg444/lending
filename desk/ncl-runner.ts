@@ -166,6 +166,8 @@ export class NclDeskRunner {
   private readonly lanePool: NclLanePool;
   private readonly boundCache = new Map<string, BoundNclSeries>();
   private readonly reboardCooldown = new Map<string, number>();
+  private readonly fundedLogged = new Set<string>();
+  private readonly failedReasonByQuote = new Map<string, string>();
   private running = false;
 
   constructor(deps: NclRunnerDeps) {
@@ -252,12 +254,53 @@ export class NclDeskRunner {
     );
     if (!intentCoin) return false;
 
+    if (!this.fundedLogged.has(quote.quoteId)) {
+      this.fundedLogged.add(quote.quoteId);
+      this.deps.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "funded",
+        quoteId: quote.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: quote.payoutRail,
+        loanAmountCents: quote.loanAmountCents,
+        btcNotionalSats: quote.btcNotionalSats,
+        payoutAmount: quote.payoutAmount,
+        simpleApr: Number(quote.simpleApr.toFixed(6)),
+        outcome: "pending",
+        callerKey: quote.callerKey,
+      });
+    }
+
+    const recordOpenFailure = (reason: string) => {
+      if (this.failedReasonByQuote.get(quote.quoteId) === reason) return;
+      this.failedReasonByQuote.set(quote.quoteId, reason);
+      this.deps.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "failed_fill",
+        quoteId: quote.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: quote.payoutRail,
+        loanAmountCents: quote.loanAmountCents,
+        btcNotionalSats: quote.btcNotionalSats,
+        payoutAmount: quote.payoutAmount,
+        simpleApr: Number(quote.simpleApr.toFixed(6)),
+        outcome: "failed",
+        reason,
+        callerKey: quote.callerKey,
+      });
+    };
+
     const laneCoins = await this.deps.listScriptCoins(series.mintPkScriptHex);
     const validLanes = laneCoins.filter(
       (c) => coinAssetAmount(c, series.controlAssetId) === 1n && (minExpiry <= 0 || (c.expiresAt ?? 0) >= minExpiry),
     );
     const laneKey = this.lanePool.acquire(validLanes.map((c) => c.outpointKey), now * 1000);
-    if (!laneKey) return false;
+    if (!laneKey) {
+      recordOpenFailure("mint lane busy");
+      return false;
+    }
     const mintLaneCoin = validLanes.find((c) => c.outpointKey === laneKey)!;
 
     let succeeded = false;
@@ -293,7 +336,10 @@ export class NclDeskRunner {
           ? deskCoins.filter((c) => (c.expiresAt ?? 0) >= minExpiry)
           : deskCoins;
         const selected = selectPureBtcCoins(eligibleDeskCoins, neededSats, spentDeskCoins);
-        if (!selected) return false;
+        if (!selected) {
+          recordOpenFailure("desk btc float short");
+          return false;
+        }
         for (const c of selected.coins) {
           mmSpends.push(this.deps.toDeskSignedSpend(c));
           pickedKeys.push(c.outpointKey);
@@ -303,7 +349,10 @@ export class NclDeskRunner {
         }
       } else {
         const assetSel = selectAssetCoins(deskCoins, quote.payoutAssetId!, payoutAmount, spentDeskCoins);
-        if (!assetSel) return false;
+        if (!assetSel) {
+          recordOpenFailure("desk usd float short");
+          return false;
+        }
         const assetChange = assetSel.totalUnits - payoutAmount;
         const usdChangeCarrier = assetChange > 0n ? NCL_CARRIER_SATS : 0n;
         // Total sats needed from MM: payoutCarrier + userLongCarrier + shortCarrier + usdChangeCarrier
@@ -358,11 +407,31 @@ export class NclDeskRunner {
       const txid = await this.deps.submitCovenantTx(built);
       for (const k of pickedKeys) spentDeskCoins.add(k);
       this.deps.catalog.markOpenQuote(quote.quoteId, "filled", txid);
+      this.deps.catalog.markQuoteEventOutcome(quote.quoteId, "filled", txid);
+      this.deps.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "filled",
+        quoteId: quote.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: quote.payoutRail,
+        loanAmountCents: quote.loanAmountCents,
+        btcNotionalSats: quote.btcNotionalSats,
+        payoutAmount: quote.payoutAmount,
+        simpleApr: Number(quote.simpleApr.toFixed(6)),
+        outcome: "filled",
+        fillTxid: txid,
+        callerKey: quote.callerKey,
+      });
+      this.fundedLogged.delete(quote.quoteId);
+      this.failedReasonByQuote.delete(quote.quoteId);
       this.log(`ncl open filled quote=${quote.quoteId.slice(0, 12)} series=${series.symbol} txid=${txid}`);
       succeeded = true;
       return true;
     } catch (err) {
-      this.log(`ncl open fill failed quote=${quote.quoteId.slice(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      recordOpenFailure(msg);
+      this.log(`ncl open fill failed quote=${quote.quoteId.slice(0, 12)}: ${msg}`);
       return false;
     } finally {
       if (!succeeded) this.lanePool.release(laneKey);
@@ -407,10 +476,49 @@ export class NclDeskRunner {
     });
     if (!intentCoin) return false;
 
+    if (!this.fundedLogged.has(quote.quoteId)) {
+      this.fundedLogged.add(quote.quoteId);
+      this.deps.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "exit_funded",
+        quoteId: quote.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: quote.mode,
+        loanAmountCents: quote.repayUsdCents,
+        btcNotionalSats: quote.btcNotionalSats,
+        payoutAmount: quote.netBtcOutSats,
+        outcome: "pending",
+        callerKey: quote.callerKey,
+      });
+    }
+
+    const recordExitFailure = (reason: string) => {
+      if (this.failedReasonByQuote.get(quote.quoteId) === reason) return;
+      this.failedReasonByQuote.set(quote.quoteId, reason);
+      this.deps.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "exit_failed_fill",
+        quoteId: quote.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: quote.mode,
+        loanAmountCents: quote.repayUsdCents,
+        btcNotionalSats: quote.btcNotionalSats,
+        payoutAmount: quote.netBtcOutSats,
+        outcome: "failed",
+        reason,
+        callerKey: quote.callerKey,
+      });
+    };
+
     const btcOutSats = BigInt(quote.netBtcOutSats);
     const neededSats = btcOutSats + NCL_CARRIER_SATS;
     const selected = selectPureBtcCoins(deskCoins, neededSats, spentDeskCoins);
-    if (!selected) return false;
+    if (!selected) {
+      recordExitFailure("desk btc float short");
+      return false;
+    }
 
     try {
       const boundExit = bindNclExitIntent({
@@ -440,10 +548,29 @@ export class NclDeskRunner {
       const txid = await this.deps.submitCovenantTx(built);
       for (const c of selected.coins) spentDeskCoins.add(c.outpointKey);
       this.deps.catalog.markExitQuote(quote.quoteId, "filled", txid);
+      this.deps.catalog.markQuoteEventOutcome(quote.quoteId, "filled", txid);
+      this.deps.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "exit_filled",
+        quoteId: quote.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: quote.mode,
+        loanAmountCents: quote.repayUsdCents,
+        btcNotionalSats: quote.btcNotionalSats,
+        payoutAmount: quote.netBtcOutSats,
+        outcome: "filled",
+        fillTxid: txid,
+        callerKey: quote.callerKey,
+      });
+      this.fundedLogged.delete(quote.quoteId);
+      this.failedReasonByQuote.delete(quote.quoteId);
       this.log(`ncl exit filled quote=${quote.quoteId.slice(0, 12)} mode=${quote.mode} txid=${txid}`);
       return true;
     } catch (err) {
-      this.log(`ncl exit fill failed quote=${quote.quoteId.slice(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      recordExitFailure(msg);
+      this.log(`ncl exit fill failed quote=${quote.quoteId.slice(0, 12)}: ${msg}`);
       return false;
     }
   }
@@ -510,6 +637,16 @@ export class NclDeskRunner {
           checkpoint: this.deps.checkpoint,
         });
         const txid = await this.deps.submitCovenantTx(built);
+        this.deps.catalog.recordQuoteEvent({
+          occurredAt: this.nowSec(),
+          eventType: "burn",
+          seriesId: series.seriesId,
+          symbol: series.symbol,
+          btcNotionalSats: burnQty.toString(),
+          payoutAmount: burnQty.toString(),
+          outcome: "filled",
+          fillTxid: txid,
+        });
         this.log(`ncl rebalance burn series=${series.symbol} qty=${burnQty} txid=${txid}`);
         burnedCount += 1;
       } catch (err) {

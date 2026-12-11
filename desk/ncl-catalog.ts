@@ -25,6 +25,90 @@ export type NclSeriesRegistrationInput = Omit<NclRegisteredSeries, "acceptingOpe
 
 export type NclQuoteStatus = "open" | "filled" | "expired" | "cancelled";
 
+export type NclQuoteEventType =
+  | "preview"
+  | "firm"
+  | "funded"
+  | "filled"
+  | "failed_fill"
+  | "exit_preview"
+  | "exit_firm"
+  | "exit_funded"
+  | "exit_filled"
+  | "exit_failed_fill"
+  | "burn"
+  | "refused";
+
+export type NclQuoteEventOutcome =
+  | "ok"
+  | "pending"
+  | "filled"
+  | "expired"
+  | "replaced"
+  | "failed"
+  | "refused";
+
+export type NclQuoteEventInput = {
+  occurredAt: number;
+  eventType: NclQuoteEventType;
+  quoteId?: string | null;
+  seriesId?: string | null;
+  symbol?: string | null;
+  railOrMode?: "btc" | "usd" | "cashless" | "usd_repay" | null;
+  loanAmountCents?: string | null;
+  btcNotionalSats?: string | null;
+  payoutAmount?: string | null;
+  simpleApr?: number | null;
+  outcome: NclQuoteEventOutcome;
+  reason?: string | null;
+  fillTxid?: string | null;
+  callerKey?: string | null;
+};
+
+export type NclQuoteEventRow = {
+  id: number;
+  occurredAt: number;
+  eventType: NclQuoteEventType;
+  quoteId: string | null;
+  seriesId: string | null;
+  symbol: string | null;
+  railOrMode: "btc" | "usd" | "cashless" | "usd_repay" | null;
+  loanAmountCents: string | null;
+  btcNotionalSats: string | null;
+  payoutAmount: string | null;
+  simpleApr: number | null;
+  outcome: NclQuoteEventOutcome;
+  reason: string | null;
+  fillTxid: string | null;
+  callerKey: string | null;
+};
+
+export type NclQuoteEventSummary = {
+  previews: number;
+  firm: number;
+  funded: number;
+  filled: number;
+  failedFills: number;
+  exitsFirm: number;
+  exitsFilled: number;
+  burns: number;
+  refused: number;
+  refusedByReason: Record<string, number>;
+};
+
+export type NclSeriesAccountingStats = {
+  openFillsCount: number;
+  exitFillsCount: number;
+  burnCount: number;
+  filledOpenNotionalSats: bigint;
+  filledOpenPayoutEqSats: bigint;
+  filledOpenLoanCents: bigint;
+  filledExitNotionalSats: bigint;
+  pendingOpenNotionalSats: bigint;
+  pendingOpenPayoutEqSats: bigint;
+  sqliteNetShortSats: bigint;
+};
+
 export type NclOpenQuoteRow = {
   quoteId: string;
   seriesId: string;
@@ -191,6 +275,24 @@ type ExitQuoteDbRow = {
   created_at: number;
 };
 
+type QuoteEventDbRow = {
+  id: number;
+  occurred_at: number;
+  event_type: NclQuoteEventType;
+  quote_id: string | null;
+  series_id: string | null;
+  symbol: string | null;
+  rail_or_mode: "btc" | "usd" | "cashless" | "usd_repay" | null;
+  loan_amount_cents: string | null;
+  btc_notional_sats: string | null;
+  payout_amount: string | null;
+  simple_apr: number | null;
+  outcome: NclQuoteEventOutcome;
+  reason: string | null;
+  fill_txid: string | null;
+  caller_key: string | null;
+};
+
 function rowToSeries(r: SeriesDbRow): NclRegisteredSeries {
   return {
     seriesId: r.series_id,
@@ -277,6 +379,26 @@ function rowToExitQuote(r: ExitQuoteDbRow): NclExitQuoteRow {
   };
 }
 
+function rowToQuoteEvent(r: QuoteEventDbRow): NclQuoteEventRow {
+  return {
+    id: r.id,
+    occurredAt: r.occurred_at,
+    eventType: r.event_type,
+    quoteId: r.quote_id,
+    seriesId: r.series_id,
+    symbol: r.symbol,
+    railOrMode: r.rail_or_mode,
+    loanAmountCents: r.loan_amount_cents,
+    btcNotionalSats: r.btc_notional_sats,
+    payoutAmount: r.payout_amount,
+    simpleApr: r.simple_apr,
+    outcome: r.outcome,
+    reason: r.reason,
+    fillTxid: r.fill_txid,
+    callerKey: r.caller_key,
+  };
+}
+
 /**
  * Crash-safe SQLite WAL catalog & quote book for standardized NCL V1 series.
  * Completely independent from V4 `book.json`.
@@ -285,6 +407,9 @@ export class NclCatalog {
   readonly file: string;
   private readonly db: DatabaseSync;
   private closed = false;
+  private readonly pendingBufferedEvents: NclQuoteEventInput[] = [];
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastPruneAt = 0;
 
   private readonly stmtUpsertSeries: StatementSync;
   private readonly stmtGetSeries: StatementSync;
@@ -294,15 +419,23 @@ export class NclCatalog {
   private readonly stmtInsertOpenQuote: StatementSync;
   private readonly stmtGetOpenQuote: StatementSync;
   private readonly stmtListOpenQuotesByStatus: StatementSync;
+  private readonly stmtListSeriesOpenQuotesByStatus: StatementSync;
   private readonly stmtUpdateOpenQuoteStatus: StatementSync;
   private readonly stmtCountCallerOpenQuotes: StatementSync;
   private readonly stmtExpireOpenQuotes: StatementSync;
   private readonly stmtInsertExitQuote: StatementSync;
   private readonly stmtGetExitQuote: StatementSync;
   private readonly stmtListExitQuotesByStatus: StatementSync;
+  private readonly stmtListSeriesExitQuotesByStatus: StatementSync;
   private readonly stmtUpdateExitQuoteStatus: StatementSync;
   private readonly stmtCountCallerExitQuotes: StatementSync;
   private readonly stmtExpireExitQuotes: StatementSync;
+  private readonly stmtInsertQuoteEvent: StatementSync;
+  private readonly stmtUpdateQuoteEventOutcome: StatementSync;
+  private readonly stmtPruneQuoteEvents: StatementSync;
+  private readonly stmtCountSeriesBurns: StatementSync;
+  private readonly stmtSummaryEventCounts: StatementSync;
+  private readonly stmtSummaryRefusals: StatementSync;
 
   constructor(file: string) {
     this.file = file;
@@ -405,6 +538,30 @@ export class NclCatalog {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ncl_exit_status ON ncl_exit_quotes(status, deadline);
+      CREATE INDEX IF NOT EXISTS idx_ncl_open_series_status ON ncl_open_quotes(series_id, status);
+      CREATE INDEX IF NOT EXISTS idx_ncl_exit_series_status ON ncl_exit_quotes(series_id, status);
+
+      CREATE TABLE IF NOT EXISTS ncl_quote_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        occurred_at INTEGER NOT NULL,
+        event_type TEXT NOT NULL,
+        quote_id TEXT,
+        series_id TEXT,
+        symbol TEXT,
+        rail_or_mode TEXT,
+        loan_amount_cents TEXT,
+        btc_notional_sats TEXT,
+        payout_amount TEXT,
+        simple_apr REAL,
+        outcome TEXT NOT NULL,
+        reason TEXT,
+        fill_txid TEXT,
+        caller_key TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ncl_events_time ON ncl_quote_events(occurred_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_ncl_events_series ON ncl_quote_events(series_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_ncl_events_type_time ON ncl_quote_events(event_type, occurred_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ncl_events_quote ON ncl_quote_events(quote_id);
     `);
 
     this.stmtUpsertSeries = this.db.prepare(`
@@ -449,6 +606,9 @@ export class NclCatalog {
     this.stmtListOpenQuotesByStatus = this.db.prepare(
       `SELECT * FROM ncl_open_quotes WHERE status = ? ORDER BY created_at ASC`,
     );
+    this.stmtListSeriesOpenQuotesByStatus = this.db.prepare(
+      `SELECT * FROM ncl_open_quotes WHERE series_id = ? AND status = ? ORDER BY created_at ASC`,
+    );
     this.stmtUpdateOpenQuoteStatus = this.db.prepare(
       `UPDATE ncl_open_quotes SET status = ?, fill_txid = COALESCE(?, fill_txid) WHERE quote_id = ?`,
     );
@@ -476,6 +636,9 @@ export class NclCatalog {
     this.stmtListExitQuotesByStatus = this.db.prepare(
       `SELECT * FROM ncl_exit_quotes WHERE status = ? ORDER BY created_at ASC`,
     );
+    this.stmtListSeriesExitQuotesByStatus = this.db.prepare(
+      `SELECT * FROM ncl_exit_quotes WHERE series_id = ? AND status = ? ORDER BY created_at ASC`,
+    );
     this.stmtUpdateExitQuoteStatus = this.db.prepare(
       `UPDATE ncl_exit_quotes SET status = ?, fill_txid = COALESCE(?, fill_txid) WHERE quote_id = ?`,
     );
@@ -484,6 +647,31 @@ export class NclCatalog {
     );
     this.stmtExpireExitQuotes = this.db.prepare(
       `UPDATE ncl_exit_quotes SET status = 'expired' WHERE status = 'open' AND deadline <= ?`,
+    );
+
+    this.stmtInsertQuoteEvent = this.db.prepare(`
+      INSERT INTO ncl_quote_events (
+        occurred_at, event_type, quote_id, series_id, symbol, rail_or_mode,
+        loan_amount_cents, btc_notional_sats, payout_amount, simple_apr,
+        outcome, reason, fill_txid, caller_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.stmtUpdateQuoteEventOutcome = this.db.prepare(`
+      UPDATE ncl_quote_events
+      SET outcome = ?, fill_txid = COALESCE(?, fill_txid)
+      WHERE quote_id = ? AND event_type IN ('firm', 'exit_firm')
+    `);
+    this.stmtPruneQuoteEvents = this.db.prepare(
+      `DELETE FROM ncl_quote_events WHERE occurred_at < ?`,
+    );
+    this.stmtCountSeriesBurns = this.db.prepare(
+      `SELECT COUNT(*) AS count FROM ncl_quote_events WHERE series_id = ? AND event_type = 'burn'`,
+    );
+    this.stmtSummaryEventCounts = this.db.prepare(
+      `SELECT event_type, COUNT(*) AS count FROM ncl_quote_events WHERE occurred_at >= ? GROUP BY event_type`,
+    );
+    this.stmtSummaryRefusals = this.db.prepare(
+      `SELECT COALESCE(reason, 'unknown') AS reason, COUNT(*) AS count FROM ncl_quote_events WHERE event_type = 'refused' AND occurred_at >= ? GROUP BY COALESCE(reason, 'unknown')`,
     );
   }
 
@@ -607,16 +795,77 @@ export class NclCatalog {
     return sum;
   }
 
-  /** Total BTC downside exposure (advance equivalent) across open unexpired + filled open quotes on non-expired series. */
-  activeSeriesExposureSats(seriesId: string, nowSec: number): bigint {
+  /** Total Rail-B USD atomic units committed across active unexpired open quotes. */
+  activeOpenUsdOutlayUnits(nowSec: number): bigint {
     let sum = 0n;
     for (const q of this.listOpenQuotes("open")) {
-      if (q.seriesId === seriesId && q.deadline > nowSec) sum += BigInt(q.payoutSatsEquivalent);
-    }
-    for (const q of this.listOpenQuotes("filled")) {
-      if (q.seriesId === seriesId) sum += BigInt(q.payoutSatsEquivalent);
+      if (q.deadline <= nowSec) continue;
+      if (q.payoutRail === "usd") sum += BigInt(q.payoutAmount);
     }
     return sum;
+  }
+
+  /** Per-series accounting aggregates from SQLite (opens, exits, burns, pending reservations). */
+  seriesAccountingStats(seriesId: string, nowSec: number, redeemedShortSats = 0n): NclSeriesAccountingStats {
+    const openRows = this.stmtListSeriesOpenQuotesByStatus.all(seriesId, "open") as unknown as OpenQuoteDbRow[];
+    const filledOpenRows = this.stmtListSeriesOpenQuotesByStatus.all(seriesId, "filled") as unknown as OpenQuoteDbRow[];
+    const filledExitRows = this.stmtListSeriesExitQuotesByStatus.all(seriesId, "filled") as unknown as ExitQuoteDbRow[];
+    const burnRow = this.stmtCountSeriesBurns.get(seriesId) as { count?: number } | undefined;
+
+    let pendingOpenNotionalSats = 0n;
+    let pendingOpenPayoutEqSats = 0n;
+    for (const r of openRows) {
+      if (r.deadline <= nowSec) continue;
+      pendingOpenNotionalSats += BigInt(r.btc_notional_sats);
+      pendingOpenPayoutEqSats += BigInt(r.payout_sats_equivalent);
+    }
+
+    let filledOpenNotionalSats = 0n;
+    let filledOpenPayoutEqSats = 0n;
+    let filledOpenLoanCents = 0n;
+    for (const r of filledOpenRows) {
+      filledOpenNotionalSats += BigInt(r.btc_notional_sats);
+      filledOpenPayoutEqSats += BigInt(r.payout_sats_equivalent);
+      filledOpenLoanCents += BigInt(r.loan_amount_cents);
+    }
+
+    let filledExitNotionalSats = 0n;
+    for (const r of filledExitRows) {
+      filledExitNotionalSats += BigInt(r.btc_notional_sats);
+    }
+
+    const totalReduced = filledExitNotionalSats + (redeemedShortSats > 0n ? redeemedShortSats : 0n);
+    const sqliteNetShortSats = filledOpenNotionalSats > totalReduced ? filledOpenNotionalSats - totalReduced : 0n;
+
+    return {
+      openFillsCount: filledOpenRows.length,
+      exitFillsCount: filledExitRows.length,
+      burnCount: Number(burnRow?.count ?? 0),
+      filledOpenNotionalSats,
+      filledOpenPayoutEqSats,
+      filledOpenLoanCents,
+      filledExitNotionalSats,
+      pendingOpenNotionalSats,
+      pendingOpenPayoutEqSats,
+      sqliteNetShortSats,
+    };
+  }
+
+  /**
+   * Net BTC advance-equivalent exposure on `seriesId`:
+   * uses `liveNetShortSats` from the indexer when provided (or SQLite net opens minus exits & redemptions),
+   * scaled by the series' weighted-average advance-to-notional ratio, plus unexpired open reservations.
+   */
+  activeSeriesExposureSats(seriesId: string, nowSec: number, liveNetShortSats?: bigint): bigint {
+    const stats = this.seriesAccountingStats(seriesId, nowSec);
+    const netShort = liveNetShortSats !== undefined ? (liveNetShortSats > 0n ? liveNetShortSats : 0n) : stats.sqliteNetShortSats;
+    const netFilledAdvanceEq =
+      netShort === 0n
+        ? 0n
+        : stats.filledOpenNotionalSats > 0n
+          ? (netShort * stats.filledOpenPayoutEqSats + stats.filledOpenNotionalSats - 1n) / stats.filledOpenNotionalSats
+          : netShort;
+    return stats.pendingOpenPayoutEqSats + netFilledAdvanceEq;
   }
 
   insertExitQuote(row: NclExitQuoteRow): void {
@@ -675,11 +924,162 @@ export class NclCatalog {
   expireStaleQuotes(nowSec: number): { openExpired: number; exitExpired: number } {
     const openExpired = Number(this.stmtExpireOpenQuotes.run(nowSec).changes);
     const exitExpired = Number(this.stmtExpireExitQuotes.run(nowSec).changes);
+    if (nowSec - this.lastPruneAt >= 3_600) {
+      this.lastPruneAt = nowSec;
+      this.pruneQuoteEvents(nowSec);
+    }
     return { openExpired, exitExpired };
+  }
+
+  private runInsertQuoteEvent(ev: NclQuoteEventInput): void {
+    this.stmtInsertQuoteEvent.run(
+      ev.occurredAt,
+      ev.eventType,
+      ev.quoteId ?? null,
+      ev.seriesId ?? null,
+      ev.symbol ?? null,
+      ev.railOrMode ?? null,
+      ev.loanAmountCents ?? null,
+      ev.btcNotionalSats ?? null,
+      ev.payoutAmount ?? null,
+      ev.simpleApr ?? null,
+      ev.outcome,
+      ev.reason ?? null,
+      ev.fillTxid ?? null,
+      ev.callerKey ?? null,
+    );
+  }
+
+  /**
+   * Append a structured event to `ncl_quote_events`.
+   * High-frequency non-money events (`preview`, `exit_preview`, `refused`) may set `buffered: true`
+   * to batch SQLite fsyncs every 1.5s while remaining immediately visible to readers via `flushQuoteEvents()`.
+   */
+  recordQuoteEvent(ev: NclQuoteEventInput, opts?: { buffered?: boolean }): void {
+    if (this.closed) return;
+    if (opts?.buffered) {
+      this.pendingBufferedEvents.push(ev);
+      if (this.pendingBufferedEvents.length >= 50) {
+        this.flushQuoteEvents();
+      } else if (!this.flushTimer) {
+        this.flushTimer = setTimeout(() => {
+          this.flushTimer = null;
+          this.flushQuoteEvents();
+        }, 1_500);
+        this.flushTimer.unref?.();
+      }
+      return;
+    }
+    this.flushQuoteEvents();
+    this.runInsertQuoteEvent(ev);
+  }
+
+  /** Flush any buffered preview/refusal events in a single atomic SQLite transaction. */
+  flushQuoteEvents(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.closed || this.pendingBufferedEvents.length === 0) return;
+    const batch = this.pendingBufferedEvents.splice(0, this.pendingBufferedEvents.length);
+    this.db.exec("BEGIN");
+    try {
+      for (const ev of batch) this.runInsertQuoteEvent(ev);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  markQuoteEventOutcome(quoteId: string, outcome: NclQuoteEventOutcome, fillTxid?: string): void {
+    if (this.closed) return;
+    this.flushQuoteEvents();
+    this.stmtUpdateQuoteEventOutcome.run(outcome, fillTxid ?? null, quoteId);
+  }
+
+  pruneQuoteEvents(nowSec: number, retentionS = 30 * 86_400): number {
+    if (this.closed) return 0;
+    this.flushQuoteEvents();
+    const cutoff = Math.max(0, nowSec - Math.max(60, retentionS));
+    return Number(this.stmtPruneQuoteEvents.run(cutoff).changes);
+  }
+
+  listQuoteEvents(filter?: {
+    sinceSec?: number;
+    seriesId?: string;
+    eventTypes?: readonly string[];
+    railOrMode?: string;
+    beforeId?: number;
+    limit?: number;
+  }): { events: NclQuoteEventRow[]; nextBeforeId: number | null } {
+    this.flushQuoteEvents();
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter?.sinceSec !== undefined) {
+      clauses.push("occurred_at >= ?");
+      params.push(filter.sinceSec);
+    }
+    if (filter?.seriesId) {
+      clauses.push("series_id = ?");
+      params.push(filter.seriesId);
+    }
+    if (filter?.eventTypes && filter.eventTypes.length > 0) {
+      clauses.push(`event_type IN (${filter.eventTypes.map(() => "?").join(", ")})`);
+      params.push(...filter.eventTypes);
+    }
+    if (filter?.railOrMode) {
+      clauses.push("rail_or_mode = ?");
+      params.push(filter.railOrMode);
+    }
+    if (filter?.beforeId !== undefined && filter.beforeId > 0) {
+      clauses.push("id < ?");
+      params.push(filter.beforeId);
+    }
+    const limit = Math.min(500, Math.max(1, Math.floor(filter?.limit ?? 100)));
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sql = `SELECT * FROM ncl_quote_events ${where} ORDER BY id DESC LIMIT ?`;
+    const rows = this.db.prepare(sql).all(...params, limit + 1) as unknown as QuoteEventDbRow[];
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const events = sliced.map(rowToQuoteEvent);
+    const nextBeforeId = hasMore && events.length > 0 ? events[events.length - 1]!.id : null;
+    return { events, nextBeforeId };
+  }
+
+  quoteEventSummary(sinceSec: number): NclQuoteEventSummary {
+    this.flushQuoteEvents();
+    const counts = this.stmtSummaryEventCounts.all(sinceSec) as { event_type?: string; count?: number }[];
+    const byType = new Map<string, number>();
+    for (const r of counts) {
+      if (r.event_type) byType.set(r.event_type, Number(r.count ?? 0));
+    }
+    const refusals = this.stmtSummaryRefusals.all(sinceSec) as { reason?: string; count?: number }[];
+    const refusedByReason: Record<string, number> = {};
+    for (const r of refusals) {
+      refusedByReason[r.reason ?? "unknown"] = Number(r.count ?? 0);
+    }
+    return {
+      previews: (byType.get("preview") ?? 0) + (byType.get("exit_preview") ?? 0),
+      firm: byType.get("firm") ?? 0,
+      funded: (byType.get("funded") ?? 0) + (byType.get("exit_funded") ?? 0),
+      filled: byType.get("filled") ?? 0,
+      failedFills: (byType.get("failed_fill") ?? 0) + (byType.get("exit_failed_fill") ?? 0),
+      exitsFirm: byType.get("exit_firm") ?? 0,
+      exitsFilled: byType.get("exit_filled") ?? 0,
+      burns: byType.get("burn") ?? 0,
+      refused: byType.get("refused") ?? 0,
+      refusedByReason,
+    };
   }
 
   close(): void {
     if (this.closed) return;
+    this.flushQuoteEvents();
     this.closed = true;
     this.db.close();
   }

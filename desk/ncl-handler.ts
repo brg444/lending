@@ -21,7 +21,7 @@ import {
   bindNclSeries,
   type BoundNclSeries,
 } from "../protocol/ncl-contracts.ts";
-import { NCL_MIN_EMERGENCY_DELAY_S, NCL_MIN_MINT_SATS } from "../protocol/ncl-payoff.ts";
+import { NCL_MIN_EMERGENCY_DELAY_S, NCL_MIN_MINT_SATS, nclShortPayoff } from "../protocol/ncl-payoff.ts";
 import {
   formatNclSeriesSymbol,
   nclSeriesId,
@@ -33,6 +33,7 @@ import {
   type NclCatalog,
   type NclExitQuoteRow,
   type NclOpenQuoteRow,
+  type NclQuoteEventInput,
   type NclRegisteredSeries,
 } from "./ncl-catalog.ts";
 import {
@@ -53,6 +54,12 @@ export type NclSeriesChainStats = {
   vaultSats: bigint;
   vaultCoinCount: number;
   freeLaneCount: number;
+};
+
+export type NclSeriesInventory = {
+  deskShortSats: bigint;
+  deskLongSats: bigint;
+  vaultTotalSats: bigint;
 };
 
 export type NclDeskContext = {
@@ -82,6 +89,7 @@ export type NclDeskContext = {
   minMintSats?: bigint;
   maxCollateralSats?: bigint;
   seriesExposureCapSats?: bigint;
+  totalExposureCapSats?: bigint;
   quoteTtlS?: number;
   exitDelayS?: bigint;
   maxOpenQuotesPerCaller?: number;
@@ -99,6 +107,8 @@ export type NclDeskContext = {
   verifySeriesLive?: (series: NclRegisteredSeries) => Promise<{ ok: boolean; errors: string[] }>;
   /** Optional live chain stats for `GET /v1/ncl/series/:seriesId`. */
   getSeriesChainStats?: (series: NclRegisteredSeries) => Promise<NclSeriesChainStats | null>;
+  /** Optional batched live indexer inventory per series (desk Short/Long balances + vault sats). */
+  getAllSeriesInventory?: () => Promise<Map<string, NclSeriesInventory>>;
 };
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -434,6 +444,25 @@ export function createNclApiHandler(ctx: NclDeskContext) {
     return null;
   }
 
+  function recordRefusal(
+    now: number,
+    status: number,
+    reason: string,
+    meta?: Partial<Omit<NclQuoteEventInput, "occurredAt" | "eventType" | "outcome" | "reason">>,
+  ): ApiResponse {
+    ctx.catalog.recordQuoteEvent(
+      {
+        occurredAt: now,
+        eventType: "refused",
+        outcome: "refused",
+        reason,
+        ...meta,
+      },
+      { buffered: true },
+    );
+    return { status, body: { error: reason } };
+  }
+
   return async function handleNcl(req: DeskApiRequest): Promise<ApiResponse | null> {
     const { method, pathname, searchParams, callerKey } = req;
     if (!pathname.startsWith("/v1/ncl")) return null;
@@ -511,8 +540,10 @@ export function createNclApiHandler(ctx: NclDeskContext) {
             ctx.getDeskBtcFloatSats().catch(() => 0n),
           ]);
           const reservedBtc = ctx.catalog.activeOpenBtcOutlaySats(now) + ctx.catalog.activeExitBtcOutlaySats(now);
+          const reservedUsd = ctx.catalog.activeOpenUsdOutlayUnits(now);
+          const freeUsd = usdFloat > reservedUsd ? usdFloat - reservedUsd : 0n;
           const scale = 10n ** BigInt(usdDecimals - 2);
-          floatLoanCents = btcFloat >= reservedBtc + DUST_SATS * 4n ? usdFloat / scale : 0n;
+          floatLoanCents = btcFloat >= reservedBtc + DUST_SATS * 4n ? freeUsd / scale : 0n;
         } else if (spotCents != null && spotCents > 0) {
           const btcFloat = await ctx.getDeskBtcFloatSats().catch(() => 0n);
           const reservedBtc = ctx.catalog.activeOpenBtcOutlaySats(now) + ctx.catalog.activeExitBtcOutlaySats(now);
@@ -743,69 +774,284 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       return { status: 200, body: { draining: ctx.isDraining() } };
     }
 
+    // 3d. GET /v1/ncl/admin/quotes — Quote book event stream + 24-hour summary (read or write admin)
+    if (method === "GET" && pathname === "/v1/ncl/admin/quotes") {
+      const denied = requireAdmin(req, "read");
+      if (denied) return denied;
+      const now = nowSec();
+      const rawWindow = Number(searchParams.get("window_s") ?? "86400");
+      const windowS = Number.isFinite(rawWindow) ? Math.min(604_800, Math.max(60, Math.floor(rawWindow))) : 86_400;
+      const seriesIdParam = searchParams.get("series_id")?.trim().toLowerCase() || undefined;
+      if (seriesIdParam && !SERIES_ID_RE.test(seriesIdParam)) {
+        return { status: 400, body: { error: "invalid series_id" } };
+      }
+      const eventTypesParam = searchParams.get("event_type")?.trim();
+      const eventTypes = eventTypesParam
+        ? eventTypesParam.split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const railParam = searchParams.get("rail")?.trim().toLowerCase() || undefined;
+      const rawBefore = searchParams.get("before_id")?.trim();
+      const beforeId = rawBefore && /^[0-9]+$/.test(rawBefore) ? Number(rawBefore) : undefined;
+      const rawLimit = Number(searchParams.get("limit") ?? "100");
+      const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 100;
+
+      const summary = ctx.catalog.quoteEventSummary(now - 86_400);
+      const { events, nextBeforeId } = ctx.catalog.listQuoteEvents({
+        sinceSec: now - windowS,
+        seriesId: seriesIdParam,
+        eventTypes,
+        railOrMode: railParam,
+        beforeId,
+        limit,
+      });
+
+      return {
+        status: 200,
+        body: {
+          generated_at: now,
+          window_s: windowS,
+          summary_24h: {
+            previews: summary.previews,
+            firm: summary.firm,
+            funded: summary.funded,
+            filled: summary.filled,
+            failed_fills: summary.failedFills,
+            exits_firm: summary.exitsFirm,
+            exits_filled: summary.exitsFilled,
+            burns: summary.burns,
+            refused: summary.refused,
+            refused_by_reason: summary.refusedByReason,
+          },
+          events: events.map((ev) => ({
+            id: ev.id,
+            occurred_at: ev.occurredAt,
+            event_type: ev.eventType,
+            quote_id: ev.quoteId,
+            series_id: ev.seriesId,
+            symbol: ev.symbol,
+            rail_or_mode: ev.railOrMode,
+            loan_amount_cents: ev.loanAmountCents,
+            btc_notional_sats: ev.btcNotionalSats,
+            payout_amount: ev.payoutAmount,
+            simple_apr: ev.simpleApr,
+            outcome: ev.outcome,
+            reason: ev.reason,
+            fill_txid: ev.fillTxid,
+          })),
+          next_before_id: nextBeforeId,
+        },
+      };
+    }
+
+    // 3e. GET /v1/ncl/admin/exposure — Net per-series Short exposure, breakeven, and spot maturity payoff (read or write admin)
+    if (method === "GET" && pathname === "/v1/ncl/admin/exposure") {
+      const denied = requireAdmin(req, "read");
+      if (denied) return denied;
+      const now = nowSec();
+      const includeExpired = searchParams.get("include_expired") === "1" || searchParams.get("include_expired") === "true";
+
+      let spotCentsBig: bigint | null = null;
+      try {
+        const tick = await ctx.fetchSpot(false);
+        if (tick.cents > 0n) spotCentsBig = tick.cents;
+      } catch {
+        const oSpot = ctx.getOracle().spot;
+        if (oSpot && oSpot.cents > 0n) spotCentsBig = oSpot.cents;
+      }
+
+      const inventoryMap = ctx.getAllSeriesInventory
+        ? await ctx.getAllSeriesInventory().catch(() => null)
+        : null;
+      const allSeries = ctx.catalog.listSeries();
+      const strikeCap = ctx.seriesExposureCapSats ?? 0n;
+      const totalCap = ctx.totalExposureCapSats ?? 0n;
+
+      let totalLiveShort = 0n;
+      let totalPendingOpen = 0n;
+      let totalVault = 0n;
+      let totalNetUsdAdvanced = 0n;
+      let totalOwedAtMaturity = 0n;
+      let totalMaturityBtcAtSpot: bigint | null = spotCentsBig ? 0n : null;
+
+      const items = [];
+      for (const s of allSeries) {
+        const inv = inventoryMap?.get(s.seriesId) ?? null;
+        const stats = ctx.catalog.seriesAccountingStats(s.seriesId, now);
+        const liveNetShort = inv
+          ? (inv.deskShortSats > inv.deskLongSats ? inv.deskShortSats - inv.deskLongSats : 0n)
+          : stats.sqliteNetShortSats;
+        const expired = Number(s.expiry) <= now;
+        if (expired && !includeExpired && liveNetShort === 0n && stats.pendingOpenNotionalSats === 0n) continue;
+
+        const vaultTotal = inv ? inv.vaultTotalSats : 0n;
+        const exposureForCap = ctx.catalog.activeSeriesExposureSats(s.seriesId, now, liveNetShort);
+        const capUsageRatio = strikeCap > 0n ? Number(exposureForCap) / Number(strikeCap) : 0;
+        const netUsdAdvancedCents =
+          liveNetShort > 0n && stats.filledOpenNotionalSats > 0n
+            ? (liveNetShort * stats.filledOpenLoanCents) / stats.filledOpenNotionalSats
+            : 0n;
+        const owedAtMaturityCents = (s.strike1 * liveNetShort) / 100_000_000n;
+        const capAtMaturityCents = s.strike2 > 0n ? (s.strike2 * liveNetShort) / 100_000_000n : null;
+        const breakevenUsdCents =
+          liveNetShort > 0n && netUsdAdvancedCents > 0n
+            ? (netUsdAdvancedCents * 100_000_000n) / liveNetShort
+            : null;
+        let maturityBtcAtSpot: bigint | null = null;
+        if (spotCentsBig && liveNetShort > 0n) {
+          try {
+            maturityBtcAtSpot = nclShortPayoff({
+              price: spotCentsBig,
+              strike1: s.strike1,
+              strike2: s.strike2,
+              qty: liveNetShort,
+            });
+          } catch {
+            maturityBtcAtSpot = null;
+          }
+        } else if (spotCentsBig) {
+          maturityBtcAtSpot = 0n;
+        }
+        const ledgerDrift = liveNetShort - stats.sqliteNetShortSats;
+        const estimatedLoans = liveNetShort > 0n ? Math.max(1, stats.openFillsCount - stats.exitFillsCount) : 0;
+
+        totalLiveShort += liveNetShort;
+        totalPendingOpen += stats.pendingOpenNotionalSats;
+        totalVault += vaultTotal;
+        totalNetUsdAdvanced += netUsdAdvancedCents;
+        totalOwedAtMaturity += owedAtMaturityCents;
+        if (totalMaturityBtcAtSpot !== null && maturityBtcAtSpot !== null) {
+          totalMaturityBtcAtSpot += maturityBtcAtSpot;
+        }
+
+        items.push({
+          series_id: s.seriesId,
+          symbol: s.symbol,
+          expiry: Number(s.expiry),
+          days_left: Number((Math.max(0, Number(s.expiry) - now) / 86_400).toFixed(3)),
+          active: s.active,
+          accepting_opens: s.acceptingOpens,
+          strike1: s.strike1.toString(),
+          strike2: s.strike2.toString(),
+          live_short_sats: liveNetShort.toString(),
+          pending_open_sats: stats.pendingOpenNotionalSats.toString(),
+          vault_total_sats: vaultTotal.toString(),
+          exposure_sats_for_cap: exposureForCap.toString(),
+          exposure_cap_sats: strikeCap.toString(),
+          cap_usage_ratio: Number(capUsageRatio.toFixed(6)),
+          open_fills_count: stats.openFillsCount,
+          exit_fills_count: stats.exitFillsCount,
+          burn_count: stats.burnCount,
+          estimated_loans: estimatedLoans,
+          net_usd_advanced_cents: netUsdAdvancedCents.toString(),
+          owed_at_maturity_cents: owedAtMaturityCents.toString(),
+          cap_at_maturity_cents: capAtMaturityCents ? capAtMaturityCents.toString() : null,
+          breakeven_usd_cents: breakevenUsdCents ? breakevenUsdCents.toString() : null,
+          maturity_btc_at_spot_sats: maturityBtcAtSpot !== null ? maturityBtcAtSpot.toString() : null,
+          ledger_drift_sats: ledgerDrift.toString(),
+        });
+      }
+
+      return {
+        status: 200,
+        body: {
+          generated_at: now,
+          spot_cents: spotCentsBig ? spotCentsBig.toString() : null,
+          strike_cap_sats: strikeCap.toString(),
+          total_cap_sats: totalCap.toString(),
+          totals: {
+            live_short_sats: totalLiveShort.toString(),
+            pending_open_sats: totalPendingOpen.toString(),
+            vault_total_sats: totalVault.toString(),
+            net_usd_advanced_cents: totalNetUsdAdvanced.toString(),
+            owed_at_maturity_cents: totalOwedAtMaturity.toString(),
+            maturity_btc_at_spot_sats: totalMaturityBtcAtSpot !== null ? totalMaturityBtcAtSpot.toString() : null,
+          },
+          series: items,
+        },
+      };
+    }
+
     // 4. POST /v1/ncl/quote — Competitive Loan Opening RFQ (preview or firm)
     if (method === "POST" && pathname === "/v1/ncl/quote") {
-      if (ctx.isDraining()) return { status: 503, body: { error: "draining" } };
+      const now = nowSec();
+      if (ctx.isDraining()) return recordRefusal(now, 503, "draining", { callerKey });
       let raw: unknown;
       try {
         raw = await req.readBody(8_192);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "bad request";
-        return { status: msg === "body too large" ? 413 : 400, body: { error: msg } };
+        return recordRefusal(now, msg === "body too large" ? 413 : 400, msg, { callerKey });
       }
       const body = asObject(raw);
-      if (!body) return { status: 400, body: { error: "json" } };
+      if (!body) return recordRefusal(now, 400, "json", { callerKey });
 
       const preview = body.preview === true;
-      const now = nowSec();
       if (!ctx.limiter.allow(callerKey, now * 1000)) {
-        return { status: 429, body: { error: "rate limit" } };
+        return recordRefusal(now, 429, "rate limit", { callerKey });
       }
 
       const seriesId = typeof body.series_id === "string" ? body.series_id.trim().toLowerCase() : "";
-      if (!SERIES_ID_RE.test(seriesId)) return { status: 400, body: { error: "invalid series_id" } };
+      if (!SERIES_ID_RE.test(seriesId)) return recordRefusal(now, 400, "invalid series_id", { callerKey });
       const series = ctx.catalog.getSeries(seriesId);
-      if (!series || !series.active) return { status: 404, body: { error: "series not found" } };
-      if (!series.acceptingOpens) return { status: 409, body: { error: "series paused" } };
+      if (!series || !series.active) {
+        return recordRefusal(now, 404, "series not found", { seriesId, callerKey });
+      }
+      if (!series.acceptingOpens) {
+        return recordRefusal(now, 409, "series paused", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+      }
       if (Number(series.expiry) - now < ctx.minTenorS) {
-        return { status: 400, body: { error: "series too close to expiry" } };
+        return recordRefusal(now, 400, "series too close to expiry", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
       }
 
       const loanAmountCents = parsePositiveBigInt(body.loan_amount_cents);
-      if (!loanAmountCents) return { status: 400, body: { error: "invalid loan_amount_cents" } };
+      if (!loanAmountCents) {
+        return recordRefusal(now, 400, "invalid loan_amount_cents", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+      }
 
       const rawRail = typeof body.payout_rail === "string" ? body.payout_rail.trim().toLowerCase() : "btc";
       if (rawRail !== "btc" && rawRail !== "usd") {
-        return { status: 400, body: { error: "payout_rail must be btc or usd" } };
+        return recordRefusal(now, 400, "payout_rail must be btc or usd", {
+          seriesId: series.seriesId,
+          symbol: series.symbol,
+          loanAmountCents: loanAmountCents.toString(),
+          callerKey,
+        });
       }
+      const openEventMeta = {
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: rawRail as "btc" | "usd",
+        loanAmountCents: loanAmountCents.toString(),
+        callerKey,
+      };
       if (rawRail === "usd" && !ctx.usdAssetId) {
-        return { status: 400, body: { error: "usd payout rail not enabled on this desk" } };
+        return recordRefusal(now, 400, "usd payout rail not enabled on this desk", openEventMeta);
       }
 
       const userPk = typeof body.user_pk === "string" ? body.user_pk.trim().toLowerCase() : "";
       if (!preview && (!HEX64.test(userPk) || !parseXOnlyPubkey(userPk))) {
-        return { status: 400, body: { error: "invalid user_pk" } };
+        return recordRefusal(now, 400, "invalid user_pk", openEventMeta);
       }
 
       const rawPinnedPayout = body.payout_amount !== undefined && body.payout_amount !== null
         ? parsePositiveBigInt(body.payout_amount)
         : undefined;
       if (body.payout_amount !== undefined && body.payout_amount !== null && !rawPinnedPayout) {
-        return { status: 400, body: { error: "invalid payout_amount" } };
+        return recordRefusal(now, 400, "invalid payout_amount", openEventMeta);
       }
       const pinnedPayoutAmount: bigint | undefined = rawPinnedPayout ?? undefined;
       if (pinnedPayoutAmount !== undefined && rawRail !== "btc") {
-        return { status: 400, body: { error: "payout_amount override is only supported on btc rail" } };
+        return recordRefusal(now, 400, "payout_amount override is only supported on btc rail", openEventMeta);
       }
       const minCoinExpiryRaw = body.min_coin_expiry !== undefined && body.min_coin_expiry !== null
         ? Number(body.min_coin_expiry)
         : undefined;
       if (minCoinExpiryRaw !== undefined && (!Number.isSafeInteger(minCoinExpiryRaw) || minCoinExpiryRaw <= now)) {
-        return { status: 400, body: { error: "invalid min_coin_expiry" } };
+        return recordRefusal(now, 400, "invalid min_coin_expiry", openEventMeta);
       }
 
       const market = await resolveMarketEnvForSeries(series, !preview);
-      if (!market.ok) return { status: market.httpStatus, body: { error: market.reason } };
+      if (!market.ok) return recordRefusal(now, market.httpStatus, market.reason, openEventMeta);
 
       const priced = quoteNclOpen({
         series,
@@ -824,11 +1070,27 @@ export function createNclApiHandler(ctx: NclDeskContext) {
           : priced.reason === "price moved"
             ? 409
             : 400;
-        return { status, body: { error: priced.reason } };
+        return recordRefusal(now, status, priced.reason, openEventMeta);
       }
 
       const q = priced.quote;
       if (preview) {
+        ctx.catalog.recordQuoteEvent(
+          {
+            occurredAt: now,
+            eventType: "preview",
+            seriesId: series.seriesId,
+            symbol: series.symbol,
+            railOrMode: q.payoutRail,
+            loanAmountCents: q.loanAmountCents.toString(),
+            btcNotionalSats: q.btcNotionalSats.toString(),
+            payoutAmount: q.payoutAmount.toString(),
+            simpleApr: Number(q.simpleApr.toFixed(6)),
+            outcome: "ok",
+            callerKey,
+          },
+          { buffered: true },
+        );
         return {
           status: 200,
           body: {
@@ -864,48 +1126,75 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         const prev = ctx.catalog.getOpenQuote(replaceOpenId);
         if (prev && prev.status === "open" && prev.seriesId === series.seriesId && prev.userPk === userPk && prev.callerKey === callerKey) {
           ctx.catalog.markOpenQuote(prev.quoteId, "expired");
+          ctx.catalog.markQuoteEventOutcome(prev.quoteId, "replaced");
         }
       }
+      const pricedMeta = {
+        ...openEventMeta,
+        btcNotionalSats: q.btcNotionalSats.toString(),
+        payoutAmount: q.payoutAmount.toString(),
+        simpleApr: Number(q.simpleApr.toFixed(6)),
+      };
       if (ctx.catalog.countCallerOpenQuotes(callerKey, now) >= maxOpenPerCaller) {
-        return { status: 429, body: { error: "too many open quotes" } };
+        return recordRefusal(now, 429, "too many open quotes", pricedMeta);
       }
 
       const quoteId = typeof body.quote_id === "string" && body.quote_id.trim()
         ? body.quote_id.trim().toLowerCase()
         : bytesToHex(randomBytes(32));
-      if (!HEX64.test(quoteId)) return { status: 400, body: { error: "invalid quote_id" } };
+      if (!HEX64.test(quoteId)) return recordRefusal(now, 400, "invalid quote_id", pricedMeta);
       if (ctx.catalog.getOpenQuote(quoteId)) {
-        return { status: 409, body: { error: "quote_id used" } };
+        return recordRefusal(now, 409, "quote_id used", { ...pricedMeta, quoteId });
       }
 
       const resolvedPayoutKey = resolveUserPayoutKey(body);
-      if (!resolvedPayoutKey.ok) return { status: 400, body: { error: resolvedPayoutKey.error } };
+      if (!resolvedPayoutKey.ok) return recordRefusal(now, 400, resolvedPayoutKey.error, { ...pricedMeta, quoteId });
 
       const boundSeries = bindRegisteredSeries(series, ctx);
       const customPayoutScriptHex = typeof body.payout_pk_script === "string" && body.payout_pk_script.trim()
         ? body.payout_pk_script.trim().toLowerCase()
         : "";
       if (customPayoutScriptHex && (!P2TR_RE.test(customPayoutScriptHex) || !p2trOutputKey(customPayoutScriptHex))) {
-        return { status: 400, body: { error: "invalid payout_pk_script" } };
+        return recordRefusal(now, 400, "invalid payout_pk_script", { ...pricedMeta, quoteId });
       }
 
-      // Float & exposure cap checks before binding and reserving
-      if (ctx.seriesExposureCapSats !== undefined && ctx.seriesExposureCapSats > 0n) {
-        const currentExp = ctx.catalog.activeSeriesExposureSats(series.seriesId, now);
-        if (currentExp + q.payoutSatsEquivalent > ctx.seriesExposureCapSats) {
-          return { status: 503, body: { error: "exposure" } };
+      // Float & net exposure cap checks before binding and reserving
+      const needsPerSeriesCap = ctx.seriesExposureCapSats !== undefined && ctx.seriesExposureCapSats > 0n;
+      const needsTotalCap = ctx.totalExposureCapSats !== undefined && ctx.totalExposureCapSats > 0n;
+      if (needsPerSeriesCap || needsTotalCap) {
+        const invMap = ctx.getAllSeriesInventory ? await ctx.getAllSeriesInventory().catch(() => null) : null;
+        const netShortFor = (sid: string): bigint | undefined => {
+          const inv = invMap?.get(sid);
+          if (!inv) return undefined;
+          return inv.deskShortSats > inv.deskLongSats ? inv.deskShortSats - inv.deskLongSats : 0n;
+        };
+        if (needsPerSeriesCap) {
+          const currentExp = ctx.catalog.activeSeriesExposureSats(series.seriesId, now, netShortFor(series.seriesId));
+          if (currentExp + q.payoutSatsEquivalent > ctx.seriesExposureCapSats!) {
+            return recordRefusal(now, 503, "exposure", { ...pricedMeta, quoteId });
+          }
+        }
+        if (needsTotalCap) {
+          let totalExp = 0n;
+          for (const s of ctx.catalog.listSeries({ nowSec: now })) {
+            totalExp += ctx.catalog.activeSeriesExposureSats(s.seriesId, now, netShortFor(s.seriesId));
+          }
+          if (totalExp + q.payoutSatsEquivalent > ctx.totalExposureCapSats!) {
+            return recordRefusal(now, 503, "exposure", { ...pricedMeta, quoteId });
+          }
         }
       }
       if (q.payoutRail === "btc") {
         const btcFloat = await ctx.getDeskBtcFloatSats(minCoinExpiryRaw);
         const reserved = ctx.catalog.activeOpenBtcOutlaySats(now) + ctx.catalog.activeExitBtcOutlaySats(now);
         if (reserved + q.payoutAmount + DUST_SATS * 4n > btcFloat) {
-          return { status: 503, body: { error: "float short" } };
+          return recordRefusal(now, 503, "float short", { ...pricedMeta, quoteId });
         }
       } else if (ctx.getDeskUsdFloatUnits) {
         const usdFloat = await ctx.getDeskUsdFloatUnits();
-        if (q.payoutAmount > usdFloat) {
-          return { status: 503, body: { error: "float short" } };
+        const reservedUsd = ctx.catalog.activeOpenUsdOutlayUnits(now);
+        if (reservedUsd + q.payoutAmount > usdFloat) {
+          return recordRefusal(now, 503, "float short", { ...pricedMeta, quoteId });
         }
       }
 
@@ -928,13 +1217,13 @@ export function createNclApiHandler(ctx: NclDeskContext) {
           hrp: ctx.hrp,
         });
       } catch (err) {
-        return { status: 400, body: { error: err instanceof Error ? err.message : "intent bind failed" } };
+        return recordRefusal(now, 400, err instanceof Error ? err.message : "intent bind failed", { ...pricedMeta, quoteId });
       }
 
       const finalUserPayoutKeyHex = bytesToHex(boundIntent.userPkScript.subarray(2));
       const finalPayoutScriptHex = bytesToHex(boundIntent.payoutPkScript);
       if (!validateNclUserKeys(series, userPk, finalUserPayoutKeyHex, finalPayoutScriptHex)) {
-        return { status: 400, body: { error: "user keys alias system or desk keys" } };
+        return recordRefusal(now, 400, "user keys alias system or desk keys", { ...pricedMeta, quoteId });
       }
 
       const row: NclOpenQuoteRow = {
@@ -965,6 +1254,20 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         createdAt: now,
       };
       ctx.catalog.insertOpenQuote(row);
+      ctx.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "firm",
+        quoteId: row.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: row.payoutRail,
+        loanAmountCents: row.loanAmountCents,
+        btcNotionalSats: row.btcNotionalSats,
+        payoutAmount: row.payoutAmount,
+        simpleApr: Number(row.simpleApr.toFixed(6)),
+        outcome: "pending",
+        callerKey,
+      });
       return { status: 200, body: openQuoteView(row, ctx.mmId, series) };
     }
 
@@ -979,52 +1282,65 @@ export function createNclApiHandler(ctx: NclDeskContext) {
 
     // 6. POST /v1/ncl/exit/quote — Competitive Early Exit RFQ (cashless or USD repayment)
     if (method === "POST" && pathname === "/v1/ncl/exit/quote") {
-      if (ctx.isDraining()) return { status: 503, body: { error: "draining" } };
+      const now = nowSec();
+      if (ctx.isDraining()) return recordRefusal(now, 503, "draining", { callerKey });
       let raw: unknown;
       try {
         raw = await req.readBody(8_192);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "bad request";
-        return { status: msg === "body too large" ? 413 : 400, body: { error: msg } };
+        return recordRefusal(now, msg === "body too large" ? 413 : 400, msg, { callerKey });
       }
       const body = asObject(raw);
-      if (!body) return { status: 400, body: { error: "json" } };
+      if (!body) return recordRefusal(now, 400, "json", { callerKey });
 
       const preview = body.preview === true;
-      const now = nowSec();
       if (!ctx.limiter.allow(callerKey, now * 1000)) {
-        return { status: 429, body: { error: "rate limit" } };
+        return recordRefusal(now, 429, "rate limit", { callerKey });
       }
 
       const seriesId = typeof body.series_id === "string" ? body.series_id.trim().toLowerCase() : "";
-      if (!SERIES_ID_RE.test(seriesId)) return { status: 400, body: { error: "invalid series_id" } };
+      if (!SERIES_ID_RE.test(seriesId)) return recordRefusal(now, 400, "invalid series_id", { callerKey });
       const series = ctx.catalog.getSeries(seriesId);
-      if (!series) return { status: 404, body: { error: "series not found" } };
-      if (!series.active) return { status: 409, body: { error: "series paused" } };
+      if (!series) return recordRefusal(now, 404, "series not found", { seriesId, callerKey });
+      if (!series.active) {
+        return recordRefusal(now, 409, "series paused", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+      }
       if (Number(series.expiry) - now <= CLOSE_CUTOFF_S) {
-        return { status: 409, body: { error: "close cutoff" } };
+        return recordRefusal(now, 409, "close cutoff", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
       }
 
       const mode = typeof body.mode === "string" ? body.mode.trim().toLowerCase() : "cashless";
       if (mode !== "cashless" && mode !== "usd_repay") {
-        return { status: 400, body: { error: "mode must be cashless or usd_repay" } };
+        return recordRefusal(now, 400, "mode must be cashless or usd_repay", {
+          seriesId: series.seriesId,
+          symbol: series.symbol,
+          callerKey,
+        });
       }
+      const exitBaseMeta = {
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: mode as "cashless" | "usd_repay",
+        callerKey,
+      };
       if (mode === "usd_repay" && !ctx.usdAssetId) {
-        return { status: 400, body: { error: "usd_repay not enabled on this desk" } };
+        return recordRefusal(now, 400, "usd_repay not enabled on this desk", exitBaseMeta);
       }
 
       const btcNotionalSats = parsePositiveBigInt(body.btc_notional_sats);
       if (!btcNotionalSats || btcNotionalSats <= DUST_SATS || btcNotionalSats > Q_MAX) {
-        return { status: 400, body: { error: "invalid btc_notional_sats" } };
+        return recordRefusal(now, 400, "invalid btc_notional_sats", exitBaseMeta);
       }
+      const exitEventMeta = { ...exitBaseMeta, btcNotionalSats: btcNotionalSats.toString() };
 
       const userPk = typeof body.user_pk === "string" ? body.user_pk.trim().toLowerCase() : "";
       if (!preview && (!HEX64.test(userPk) || !parseXOnlyPubkey(userPk))) {
-        return { status: 400, body: { error: "invalid user_pk" } };
+        return recordRefusal(now, 400, "invalid user_pk", exitEventMeta);
       }
 
       const market = await resolveMarketEnvForSeries(series, !preview);
-      if (!market.ok) return { status: market.httpStatus, body: { error: market.reason } };
+      if (!market.ok) return recordRefusal(now, market.httpStatus, market.reason, exitEventMeta);
 
       const priced = quoteNclExit({
         series,
@@ -1035,12 +1351,27 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       });
       if (!priced.ok) {
         const status = priced.reason === "funding rate" || priced.reason === "spot unavailable" ? 503 : 400;
-        return { status, body: { error: priced.reason } };
+        return recordRefusal(now, status, priced.reason, exitEventMeta);
       }
       const q = priced.quote;
       const btcOutSats = q.mode === "cashless" ? q.netBtcOutSats : q.btcReturnedSats;
 
       if (preview) {
+        ctx.catalog.recordQuoteEvent(
+          {
+            occurredAt: now,
+            eventType: "exit_preview",
+            seriesId: series.seriesId,
+            symbol: series.symbol,
+            railOrMode: q.mode,
+            loanAmountCents: q.mode === "usd_repay" ? q.repayUsdCents.toString() : null,
+            btcNotionalSats: q.btcNotionalSats.toString(),
+            payoutAmount: btcOutSats.toString(),
+            outcome: "ok",
+            callerKey,
+          },
+          { buffered: true },
+        );
         return {
           status: 200,
           body: {
@@ -1068,27 +1399,33 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         const prev = ctx.catalog.getExitQuote(replaceExitId);
         if (prev && prev.status === "open" && prev.seriesId === series.seriesId && prev.userPk === userPk && prev.callerKey === callerKey) {
           ctx.catalog.markExitQuote(prev.quoteId, "expired");
+          ctx.catalog.markQuoteEventOutcome(prev.quoteId, "replaced");
         }
       }
+      const pricedExitMeta = {
+        ...exitEventMeta,
+        loanAmountCents: q.mode === "usd_repay" ? q.repayUsdCents.toString() : null,
+        payoutAmount: btcOutSats.toString(),
+      };
       if (ctx.catalog.countCallerExitQuotes(callerKey, now) >= maxOpenPerCaller) {
-        return { status: 429, body: { error: "too many open quotes" } };
+        return recordRefusal(now, 429, "too many open quotes", pricedExitMeta);
       }
 
       const quoteId = typeof body.quote_id === "string" && body.quote_id.trim()
         ? body.quote_id.trim().toLowerCase()
         : bytesToHex(randomBytes(32));
-      if (!HEX64.test(quoteId)) return { status: 400, body: { error: "invalid quote_id" } };
+      if (!HEX64.test(quoteId)) return recordRefusal(now, 400, "invalid quote_id", pricedExitMeta);
       if (ctx.catalog.getExitQuote(quoteId)) {
-        return { status: 409, body: { error: "quote_id used" } };
+        return recordRefusal(now, 409, "quote_id used", { ...pricedExitMeta, quoteId });
       }
 
       const resolvedPayoutKey = resolveUserPayoutKey(body);
-      if (!resolvedPayoutKey.ok) return { status: 400, body: { error: resolvedPayoutKey.error } };
+      if (!resolvedPayoutKey.ok) return recordRefusal(now, 400, resolvedPayoutKey.error, { ...pricedExitMeta, quoteId });
 
       const btcFloat = await ctx.getDeskBtcFloatSats();
       const reserved = ctx.catalog.activeOpenBtcOutlaySats(now) + ctx.catalog.activeExitBtcOutlaySats(now);
       if (reserved + btcOutSats + DUST_SATS * 4n > btcFloat) {
-        return { status: 503, body: { error: "float short" } };
+        return recordRefusal(now, 503, "float short", { ...pricedExitMeta, quoteId });
       }
 
       const deadline = now + quoteTtlS;
@@ -1105,13 +1442,13 @@ export function createNclApiHandler(ctx: NclDeskContext) {
           hrp: ctx.hrp,
         });
       } catch (err) {
-        return { status: 400, body: { error: err instanceof Error ? err.message : "exit intent bind failed" } };
+        return recordRefusal(now, 400, err instanceof Error ? err.message : "exit intent bind failed", { ...pricedExitMeta, quoteId });
       }
 
       const finalUserPayoutKeyHex = bytesToHex(boundExit.userPkScript.subarray(2));
       const finalUserScriptHex = bytesToHex(boundExit.userPkScript);
       if (!validateNclUserKeys(series, userPk, finalUserPayoutKeyHex, finalUserScriptHex)) {
-        return { status: 400, body: { error: "user keys alias system or desk keys" } };
+        return recordRefusal(now, 400, "user keys alias system or desk keys", { ...pricedExitMeta, quoteId });
       }
 
       const row: NclExitQuoteRow = {
@@ -1136,6 +1473,19 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         createdAt: now,
       };
       ctx.catalog.insertExitQuote(row);
+      ctx.catalog.recordQuoteEvent({
+        occurredAt: now,
+        eventType: "exit_firm",
+        quoteId: row.quoteId,
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        railOrMode: row.mode,
+        loanAmountCents: row.repayUsdCents,
+        btcNotionalSats: row.btcNotionalSats,
+        payoutAmount: row.netBtcOutSats,
+        outcome: "pending",
+        callerKey,
+      });
       return { status: 200, body: exitQuoteView(row, ctx.mmId, series) };
     }
 

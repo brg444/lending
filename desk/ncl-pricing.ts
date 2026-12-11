@@ -213,9 +213,12 @@ export function priceNclSeriesIndicative(
   if (!Number.isFinite(totalPremiumFraction) || totalPremiumFraction >= 1 - MIN_ADVANCE_FRACTION) {
     return null;
   }
-  const openingLtv = 1 - totalPremiumFraction;
-  const advanceCentsPerBtc = BigInt(Math.floor(openingLtv * env.spotCents));
+  const rawOpeningLtv = 1 - totalPremiumFraction;
+  const rawAdvanceCentsPerBtc = BigInt(Math.floor(rawOpeningLtv * env.spotCents));
+  // Match quoteNclOpen's repayment >= loan floor so indicative APR never reports negative interest.
+  const advanceCentsPerBtc = rawAdvanceCentsPerBtc > series.strike1 ? series.strike1 : rawAdvanceCentsPerBtc;
   if (advanceCentsPerBtc <= 0n) return null;
+  const openingLtv = Number(advanceCentsPerBtc) / env.spotCents;
 
   const repaymentCentsPerBtc = series.strike1;
   const capCentsPerBtc = series.strike2 > 0n ? series.strike2 : null;
