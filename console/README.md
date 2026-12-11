@@ -10,9 +10,12 @@ The proxy only answers origins listed in the desk's `CONSOLE_ORIGINS`.
 
 ## The token never ships in the build
 
-Anything prefixed `VITE_` is baked into the public JavaScript, so the console has no token variable. The
-operator pastes the read-only token when the console opens. It is kept in `sessionStorage` for that tab
-and dropped on Sign out or when the tab closes. A 401 or 403 sends the operator back to the token screen.
+Anything prefixed `VITE_` is baked into the public JavaScript, so the console has no `VITE_` token variable.
+In production (`server.mjs`), you can set `DESK_ADMIN_READ` strictly in the **server** environment: `server.mjs`
+proxies only the 4 read-only `GET /desk-api/{status,quotes,exposure,maturity}` endpoints server-side, so the
+token never enters browser JavaScript or storage (optionally set `CONSOLE_PASSWORD` to require HTTP Basic Auth).
+When running `npm run dev` locally or when `DESK_ADMIN_READ` is unset on the server, the operator pastes the
+read-only token into the browser gate (stored in `sessionStorage` until Sign out or tab close).
 
 ## Run it
 

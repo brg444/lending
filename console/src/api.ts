@@ -247,6 +247,21 @@ export type Client = {
   get<T>(endpoint: Endpoint, params?: Record<string, string>): Promise<T>;
 };
 
+async function parseResponse<T>(res: Response, endpoint: Endpoint): Promise<T> {
+  if (res.status === 401 || res.status === 403) throw new AuthError(`The desk refused the token (${res.status}).`);
+  if (!res.ok) {
+    let msg = `${res.status}`;
+    try {
+      const body = (await res.json()) as { error?: unknown };
+      if (typeof body.error === "string") msg = `${res.status} ${body.error}`;
+    } catch {
+      // keep status only
+    }
+    throw new Error(`The desk answered ${msg} for ${endpoint}.`);
+  }
+  return (await res.json()) as T;
+}
+
 export function createClient(baseUrl: string, token: string): Client {
   const base = baseUrl.replace(/\/+$/, "");
   return {
@@ -258,18 +273,33 @@ export function createClient(baseUrl: string, token: string): Client {
         cache: "no-store",
         credentials: "omit",
       });
-      if (res.status === 401 || res.status === 403) throw new AuthError(`The desk refused the token (${res.status}).`);
-      if (!res.ok) {
-        let msg = `${res.status}`;
-        try {
-          const body = (await res.json()) as { error?: unknown };
-          if (typeof body.error === "string") msg = `${res.status} ${body.error}`;
-        } catch {
-          // keep status only
-        }
-        throw new Error(`The desk answered ${msg} for ${endpoint}.`);
-      }
-      return (await res.json()) as T;
+      return parseResponse<T>(res, endpoint);
     },
   };
+}
+
+/** Same-origin client backed by server.mjs's read-only /desk-api proxy (keeps DESK_ADMIN_READ strictly server-side). */
+export function createProxyClient(): Client {
+  return {
+    async get<T>(endpoint: Endpoint, params?: Record<string, string>): Promise<T> {
+      const qs = params && Object.keys(params).length ? `?${new URLSearchParams(params).toString()}` : "";
+      const res = await fetch(`/desk-api/${endpoint}${qs}`, {
+        method: "GET",
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      return parseResponse<T>(res, endpoint);
+    },
+  };
+}
+
+export async function detectServerProxy(): Promise<boolean> {
+  try {
+    const res = await fetch("/desk-api/config", { method: "GET", cache: "no-store", credentials: "same-origin" });
+    if (!res.ok) return false;
+    const body = (await res.json()) as { proxyEnabled?: unknown };
+    return body.proxyEnabled === true;
+  } catch {
+    return false;
+  }
 }

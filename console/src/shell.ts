@@ -19,7 +19,7 @@ export function blockerText(b: string): string {
   return BLOCKER_LABELS[b] ?? b.replace(/_/g, " ");
 }
 
-export function header(state: State, onSignOut: () => void): HTMLElement {
+export function header(state: State, onSignOut: (() => void) | null): HTMLElement {
   const st = state.status;
   const updated = state.lastOkAt ? ago(Date.now() / 1000 - state.lastOkAt) : "loading";
   return h(
@@ -45,7 +45,9 @@ export function header(state: State, onSignOut: () => void): HTMLElement {
           state.demo ? "Demo data" : `${st?.mm_id ?? "desk"} · ${st?.network ?? "…"}`,
         ),
         h("span", { class: "updated", "aria-live": "polite" }, state.error ? "Update failed" : `Updated ${updated}`),
-        h("button", { type: "button", class: "btn-quiet", onclick: onSignOut }, state.demo ? "Exit demo" : "Sign out"),
+        onSignOut
+          ? h("button", { type: "button", class: "btn-quiet", onclick: onSignOut }, state.demo ? "Exit demo" : "Sign out")
+          : null,
       ),
     ),
   );

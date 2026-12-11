@@ -1,5 +1,5 @@
 import "./style.css";
-import { AuthError, createClient, type Client, type Endpoint } from "./api.ts";
+import { AuthError, createClient, createProxyClient, detectServerProxy, type Client, type Endpoint } from "./api.ts";
 import { demoClient } from "./demo.ts";
 import { h } from "./dom.ts";
 import { ago } from "./format.ts";
@@ -26,6 +26,7 @@ function routeFromHash(): Route {
 
 let state: State = initialState(routeFromHash(), isDemo);
 let client: Client | null = null;
+let usingServerProxy = false;
 let timer: number | undefined;
 let inflight = false;
 
@@ -119,7 +120,7 @@ function render(): void {
   const app = h(
     "div",
     { class: "app" },
-    header(state, () => signOut()),
+    header(state, usingServerProxy ? null : () => signOut()),
     healthStrip(state.status),
     state.error ? h("div", { class: "errbar", role: "status" }, `${state.error} Showing the last good data${state.lastOkAt ? ` from ${ago(Date.now() / 1000 - state.lastOkAt)}` : ""}.`) : null,
     view(),
@@ -214,10 +215,18 @@ window.setInterval(() => {
   if (el && state.lastOkAt && !state.error) el.textContent = `Updated ${ago(Date.now() / 1000 - state.lastOkAt)}`;
 }, 5_000);
 
-if (isDemo) {
-  client = demoClient();
-  startPolling();
-} else {
+async function boot(): Promise<void> {
+  if (isDemo) {
+    client = demoClient();
+    startPolling();
+    return;
+  }
+  if (await detectServerProxy()) {
+    usingServerProxy = true;
+    client = createProxyClient();
+    startPolling();
+    return;
+  }
   const saved = sessionStorage.getItem(TOKEN_KEY);
   if (saved) {
     client = createClient(API_URL, saved);
@@ -226,3 +235,5 @@ if (isDemo) {
     renderGate();
   }
 }
+
+void boot();
