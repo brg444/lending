@@ -921,6 +921,37 @@ test("NCL Satora rail pinning: enforces exact payout_amount within 1% and min_co
     assert.equal(body.payout_amount, "2000100");
     assert.equal(body.min_coin_expiry, requiredExpiry);
     assert.equal(body.payout_pk_script, vhtlcScript);
+
+    // GET /v1/ncl/series reports max_loan_cents bounded by live desk float & cap
+    const cat = await handler(makeReq("GET", "/v1/ncl/series"));
+    assert.equal(cat?.status, 200);
+    const maxLoanCents = BigInt(String((cat!.body as { max_loan_cents: string }).max_loan_cents));
+    // 50,000,000 sats float at $50,000 spot with 2% safety buffer (~$24,499)
+    assert.ok(maxLoanCents > 2_000_000n && maxLoanCents < 2_500_000n, `unexpected max_loan_cents: ${maxLoanCents}`);
+
+    // Zero-interest deep-capped quote must still enforce repaymentAmountCents >= loanAmountCents even with -0.5% pinned payout
+    const zeroRate = quoteNclOpen({
+      series: { strike1: 1_800_000n, strike2: 6_000_000n, expiry: BigInt(nowSec + 195 * 86_400) },
+      loanAmountCents: 100_000n,
+      payoutRail: "btc",
+      pinnedPayoutAmount: 1_990_000n, // -0.5% drift at $50k spot
+      env: {
+        spotCents: 5_000_000,
+        vol: 0.7,
+        limitVol: 0.85,
+        fundingRate: 0.02,
+        financingSpreadBps: 25,
+        extrinsicSpreadBps: 150,
+        nowSec,
+      },
+    });
+    assert.equal(zeroRate.ok, true);
+    if (zeroRate.ok) {
+      assert.ok(
+        zeroRate.quote.repaymentAmountCents >= zeroRate.quote.loanAmountCents,
+        `repayment ${zeroRate.quote.repaymentAmountCents} must be >= loan ${zeroRate.quote.loanAmountCents}`,
+      );
+    }
   } finally {
     catalog.close();
     await rm(dir, { recursive: true, force: true });

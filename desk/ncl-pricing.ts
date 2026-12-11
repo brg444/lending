@@ -301,6 +301,11 @@ export function quoteNclOpen(input: {
   if (payoutRail === "btc" && btcNotionalSats < payoutAmount + minPremiumSats) {
     btcNotionalSats = payoutAmount + minPremiumSats;
   }
+  // Never lend more per BTC than Strike 1 (guarantees contract repayment >= loanAmountCents, never negative interest).
+  const minNotionalForStrike1 = ceilDiv(loanAmountCents * SATS, series.strike1);
+  if (btcNotionalSats < minNotionalForStrike1) {
+    btcNotionalSats = minNotionalForStrike1;
+  }
 
   const minSats = input.minMintSats && input.minMintSats > NCL_MIN_MINT_SATS
     ? input.minMintSats

@@ -486,6 +486,34 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         return serializeSeries(s, indicative);
       });
 
+      let maxLoanCents: bigint | null = ctx.maxLoanCents && ctx.maxLoanCents > 0n ? ctx.maxLoanCents : null;
+      if (ctx.isDraining()) {
+        maxLoanCents = 0n;
+      } else {
+        let floatLoanCents: bigint | null = null;
+        if (ctx.usdAssetId && ctx.getDeskUsdFloatUnits) {
+          const [usdFloat, btcFloat] = await Promise.all([
+            ctx.getDeskUsdFloatUnits().catch(() => 0n),
+            ctx.getDeskBtcFloatSats().catch(() => 0n),
+          ]);
+          const reservedBtc = ctx.catalog.activeOpenBtcOutlaySats(now) + ctx.catalog.activeExitBtcOutlaySats(now);
+          const scale = 10n ** BigInt(usdDecimals - 2);
+          floatLoanCents = btcFloat >= reservedBtc + DUST_SATS * 4n ? usdFloat / scale : 0n;
+        } else if (spotCents != null && spotCents > 0) {
+          const btcFloat = await ctx.getDeskBtcFloatSats().catch(() => 0n);
+          const reservedBtc = ctx.catalog.activeOpenBtcOutlaySats(now) + ctx.catalog.activeExitBtcOutlaySats(now);
+          const buffer = reservedBtc + DUST_SATS * 4n;
+          const freeSats = btcFloat > buffer ? btcFloat - buffer : 0n;
+          // 2% buffer so small spot moves don't invalidate the advertised desk limit.
+          const safeSats = (freeSats * 98n) / 100n;
+          floatLoanCents = (safeSats * BigInt(Math.floor(spotCents))) / 100_000_000n;
+        }
+        if (floatLoanCents !== null) {
+          maxLoanCents =
+            maxLoanCents === null ? floatLoanCents : floatLoanCents < maxLoanCents ? floatLoanCents : maxLoanCents;
+        }
+      }
+
       return {
         status: 200,
         body: {
@@ -494,6 +522,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
           usd_asset_id: ctx.usdAssetId ?? null,
           usd_decimals: usdDecimals,
           spot_cents: spotCents != null ? String(Math.round(spotCents)) : null,
+          max_loan_cents: maxLoanCents !== null ? maxLoanCents.toString() : null,
           draining: ctx.isDraining(),
           series: items,
         },
