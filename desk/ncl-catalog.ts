@@ -109,6 +109,19 @@ export type NclSeriesAccountingStats = {
   sqliteNetShortSats: bigint;
 };
 
+export type NclRedemptionRow = {
+  txid: string;
+  seriesId: string;
+  side: "short";
+  burnedSats: string;
+  payoutSats: string;
+  settlementCents: string;
+  diaTime: number;
+  oracleIdx1: number;
+  oracleIdx2: number;
+  redeemedAt: number;
+};
+
 export type NclOpenQuoteRow = {
   quoteId: string;
   seriesId: string;
@@ -293,6 +306,19 @@ type QuoteEventDbRow = {
   caller_key: string | null;
 };
 
+type RedemptionDbRow = {
+  txid: string;
+  series_id: string;
+  side: "short";
+  burned_sats: string;
+  payout_sats: string;
+  settlement_cents: string;
+  dia_time: number;
+  oracle_idx1: number;
+  oracle_idx2: number;
+  redeemed_at: number;
+};
+
 function rowToSeries(r: SeriesDbRow): NclRegisteredSeries {
   return {
     seriesId: r.series_id,
@@ -399,6 +425,21 @@ function rowToQuoteEvent(r: QuoteEventDbRow): NclQuoteEventRow {
   };
 }
 
+function rowToRedemption(r: RedemptionDbRow): NclRedemptionRow {
+  return {
+    txid: r.txid,
+    seriesId: r.series_id,
+    side: r.side,
+    burnedSats: r.burned_sats,
+    payoutSats: r.payout_sats,
+    settlementCents: r.settlement_cents,
+    diaTime: r.dia_time,
+    oracleIdx1: r.oracle_idx1,
+    oracleIdx2: r.oracle_idx2,
+    redeemedAt: r.redeemed_at,
+  };
+}
+
 /**
  * Crash-safe SQLite WAL catalog & quote book for standardized NCL V1 series.
  * Completely independent from V4 `book.json`.
@@ -436,6 +477,9 @@ export class NclCatalog {
   private readonly stmtCountSeriesBurns: StatementSync;
   private readonly stmtSummaryEventCounts: StatementSync;
   private readonly stmtSummaryRefusals: StatementSync;
+  private readonly stmtInsertRedemption: StatementSync;
+  private readonly stmtListRedemptionsBySeries: StatementSync;
+  private readonly stmtListAllRedemptions: StatementSync;
 
   constructor(file: string) {
     this.file = file;
@@ -562,6 +606,20 @@ export class NclCatalog {
       CREATE INDEX IF NOT EXISTS idx_ncl_events_series ON ncl_quote_events(series_id, id DESC);
       CREATE INDEX IF NOT EXISTS idx_ncl_events_type_time ON ncl_quote_events(event_type, occurred_at DESC);
       CREATE INDEX IF NOT EXISTS idx_ncl_events_quote ON ncl_quote_events(quote_id);
+
+      CREATE TABLE IF NOT EXISTS ncl_redemptions (
+        txid TEXT PRIMARY KEY,
+        series_id TEXT NOT NULL,
+        side TEXT NOT NULL,
+        burned_sats TEXT NOT NULL,
+        payout_sats TEXT NOT NULL,
+        settlement_cents TEXT NOT NULL,
+        dia_time INTEGER NOT NULL,
+        oracle_idx1 INTEGER NOT NULL,
+        oracle_idx2 INTEGER NOT NULL,
+        redeemed_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ncl_redemptions_series ON ncl_redemptions(series_id, redeemed_at DESC);
     `);
 
     this.stmtUpsertSeries = this.db.prepare(`
@@ -672,6 +730,18 @@ export class NclCatalog {
     );
     this.stmtSummaryRefusals = this.db.prepare(
       `SELECT COALESCE(reason, 'unknown') AS reason, COUNT(*) AS count FROM ncl_quote_events WHERE event_type = 'refused' AND occurred_at >= ? GROUP BY COALESCE(reason, 'unknown')`,
+    );
+    this.stmtInsertRedemption = this.db.prepare(`
+      INSERT OR IGNORE INTO ncl_redemptions (
+        txid, series_id, side, burned_sats, payout_sats, settlement_cents,
+        dia_time, oracle_idx1, oracle_idx2, redeemed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.stmtListRedemptionsBySeries = this.db.prepare(
+      `SELECT * FROM ncl_redemptions WHERE series_id = ? ORDER BY redeemed_at DESC, txid ASC`,
+    );
+    this.stmtListAllRedemptions = this.db.prepare(
+      `SELECT * FROM ncl_redemptions ORDER BY redeemed_at DESC, txid ASC`,
     );
   }
 
@@ -805,8 +875,9 @@ export class NclCatalog {
     return sum;
   }
 
-  /** Per-series accounting aggregates from SQLite (opens, exits, burns, pending reservations). */
-  seriesAccountingStats(seriesId: string, nowSec: number, redeemedShortSats = 0n): NclSeriesAccountingStats {
+  /** Per-series accounting aggregates from SQLite (opens, exits, burns, redemptions, pending reservations). */
+  seriesAccountingStats(seriesId: string, nowSec: number, redeemedShortSats?: bigint): NclSeriesAccountingStats {
+    const redeemedSats = redeemedShortSats ?? this.totalRedeemedShortSats(seriesId);
     const openRows = this.stmtListSeriesOpenQuotesByStatus.all(seriesId, "open") as unknown as OpenQuoteDbRow[];
     const filledOpenRows = this.stmtListSeriesOpenQuotesByStatus.all(seriesId, "filled") as unknown as OpenQuoteDbRow[];
     const filledExitRows = this.stmtListSeriesExitQuotesByStatus.all(seriesId, "filled") as unknown as ExitQuoteDbRow[];
@@ -834,7 +905,7 @@ export class NclCatalog {
       filledExitNotionalSats += BigInt(r.btc_notional_sats);
     }
 
-    const totalReduced = filledExitNotionalSats + (redeemedShortSats > 0n ? redeemedShortSats : 0n);
+    const totalReduced = filledExitNotionalSats + (redeemedSats > 0n ? redeemedSats : 0n);
     const sqliteNetShortSats = filledOpenNotionalSats > totalReduced ? filledOpenNotionalSats - totalReduced : 0n;
 
     return {
@@ -1075,6 +1146,39 @@ export class NclCatalog {
       refused: byType.get("refused") ?? 0,
       refusedByReason,
     };
+  }
+
+  insertRedemption(row: NclRedemptionRow): boolean {
+    const res = this.stmtInsertRedemption.run(
+      row.txid,
+      row.seriesId,
+      row.side,
+      row.burnedSats,
+      row.payoutSats,
+      row.settlementCents,
+      row.diaTime,
+      row.oracleIdx1,
+      row.oracleIdx2,
+      row.redeemedAt,
+    );
+    return Number(res.changes) > 0;
+  }
+
+  listRedemptions(seriesId?: string): NclRedemptionRow[] {
+    const rows = (
+      seriesId
+        ? this.stmtListRedemptionsBySeries.all(seriesId)
+        : this.stmtListAllRedemptions.all()
+    ) as unknown as RedemptionDbRow[];
+    return rows.map(rowToRedemption);
+  }
+
+  totalRedeemedShortSats(seriesId: string): bigint {
+    let sum = 0n;
+    for (const r of this.listRedemptions(seriesId)) {
+      if (r.side === "short") sum += BigInt(r.burnedSats);
+    }
+    return sum;
   }
 
   close(): void {

@@ -12,6 +12,7 @@ import {
 import { secp256k1, schnorr } from "@noble/curves/secp256k1.js";
 
 import { EXIT } from "../protocol/constants.ts";
+import { btcUsdFixDigest } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes } from "../protocol/hex.ts";
 import {
   bindNclGenesisVault,
@@ -1547,6 +1548,259 @@ test("NCL quote event log, net exposure cap release after exit, Rail B USD reser
     const pruned = catalog.pruneQuoteEvents(nowSec + 40 * 86_400, 30 * 86_400);
     assert.ok(pruned > 0);
     assert.ok(catalog.getOpenQuote(q1Id) !== null);
+  } finally {
+    catalog.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("NCL maturity runner: auto-merges fragmented vault, redeems Short via 2-of-3 quorum, and serves Maturity admin API", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ncl-maturity-short-"));
+  const catalog = await openNclCatalog(dir);
+  try {
+    // Expiry aligned to 300s grid right before the real pinned DIA Lasernet sample (t=1_796_310_958, $52,950.25)
+    const expiry = 1_796_310_900;
+    const diaTime = 1_796_310_958;
+    const diaPrice = 52950249541040475209728n;
+    const diaCents = 5_295_025n;
+    const diaNonce = 1795165907483585562n;
+    const diaIntentExpiry = 1_796_314_558;
+    const diaSig = hexToBytes(
+      "ba3cd638cde7b9f311a5e002a8a83919b5be13a86658572bdde23eb095c1568f65387e4f5995e8d589aacd2892a6ad162ebcb39d129ac03a756545908ea2e020",
+    );
+    const fixDigest = btcUsdFixDigest({ expiry: BigInt(expiry), cents: diaCents, time: BigInt(diaTime) });
+    const sigB = schnorr.sign(fixDigest, privKey(5));
+    const sigC = schnorr.sign(fixDigest, privKey(6));
+
+    const genVault = bindNclGenesisVault({
+      publisherPk: PUBLISHER_PK,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+    });
+
+    // Two series on the same expiry:
+    //   sAbove: K1=$25,000 (below $52,950.25 fixing -> Long ITM, Short receives ~$25k worth of BTC)
+    //   sBelow: K1=$60,000 (above $52,950.25 fixing -> Long OTM / expired_worthless, Short receives 100%)
+    const makeSeriesPayload = (strike1: string, genesisByte: string) => ({
+      strike1,
+      strike2: "0",
+      expiry,
+      genesis_txid: genesisByte.repeat(32),
+      placeholder_burn_txid: BURN_TXID,
+      bind_txids: [BIND_TXID_0],
+      genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+      oracle_pk: bytesToHex(ORACLE_A),
+      oracle_b: bytesToHex(ORACLE_B),
+      oracle_c: bytesToHex(ORACLE_C),
+      backup_pk_a: bytesToHex(BACKUP_A),
+      backup_pk_b: bytesToHex(BACKUP_B),
+    });
+
+    let nowSec = expiry + 10; // matured, but BEFORE expiry + 60 fixing window close
+    let deskShortAbove = 200_000n;
+    let vaultCoinsAbove: NclIndexedCoin[] = [];
+    let mergedOnce = false;
+    let redeemedAbove = false;
+
+    const quorumFixing = {
+      fixing: {
+        expiry,
+        cents: diaCents,
+        price: diaPrice,
+        time: diaTime,
+        nonce: diaNonce,
+        intentExpiry: diaIntentExpiry,
+        sig: diaSig,
+        oracleSig: sigB,
+        oraclePk: ORACLE_B,
+        oraclePkHex: bytesToHex(ORACLE_B),
+      },
+      oracleIdx1: 1 as const,
+      oracleSig1: sigB,
+      oracleIdx2: 2 as const,
+      oracleSig2: sigC,
+    };
+
+    const submittedKinds: string[] = [];
+    let runner!: NclDeskRunner;
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "mm-mat",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      fundingRate: 0.02,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.55,
+      minTenorS: 300,
+      limiter: new RfqLimiter({ maxPerClient: 100, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => false,
+      getOracle: () => ({ pubkey: bytesToHex(ORACLE_A), keyMismatch: false, spot: { cents: diaCents, time: nowSec } }),
+      fetchSpot: async () => ({ cents: diaCents, sources: ["test"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => 50_000_000n,
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+      getAllSeriesInventory: async () => {
+        const m = new Map();
+        for (const s of catalog.listSeries()) {
+          const isAbove = s.strike1 === 2_500_000n;
+          m.set(s.seriesId, {
+            deskShortSats: isAbove ? deskShortAbove : 0n,
+            deskLongSats: 0n,
+            vaultTotalSats: isAbove ? vaultCoinsAbove.reduce((acc, c) => acc + BigInt(c.value), 0n) : 0n,
+          });
+        }
+        return m;
+      },
+      inspectExpiryMaturity: async () => ({
+        oracles: [
+          { slot: 0, pubkey: bytesToHex(ORACLE_A), url: "https://oracle-a.test", status: "unreachable", cents: null, diaTime: null, error: "timeout" },
+          { slot: 1, pubkey: bytesToHex(ORACLE_B), url: "https://oracle-b.test", status: "signed", cents: diaCents.toString(), diaTime, error: null },
+          { slot: 2, pubkey: bytesToHex(ORACLE_C), url: "https://oracle-c.test", status: "signed", cents: diaCents.toString(), diaTime, error: null },
+        ],
+        quorum: {
+          reached: true,
+          pair: [1, 2],
+          cents: diaCents.toString(),
+          diaTime,
+          diaRawPrice: diaPrice.toString(),
+        },
+      }),
+      getLongHolderSummary: async (s) => ({
+        outstandingSats: 200_000n, // borrowers still hold Longs on both series
+        holdersCount: 2,
+        vaultRemainingSats: s.strike1 === 2_500_000n ? 105_571n : 0n,
+      }),
+      triggerSeriesShortRedeem: (series) => runner.redeemSeriesShorts(series, nowSec),
+    });
+
+    const r1 = await handler(makeReq("POST", "/v1/ncl/admin/series", { adminRole: "write", body: makeSeriesPayload("2500000", "c1") }));
+    const r2 = await handler(makeReq("POST", "/v1/ncl/admin/series", { adminRole: "write", body: makeSeriesPayload("6000000", "c2") }));
+    assert.equal(r1?.status, 201);
+    assert.equal(r2?.status, 201);
+    const idAbove = String((r1!.body as { series_id: string }).series_id);
+    const idBelow = String((r2!.body as { series_id: string }).series_id);
+    const sAbove = catalog.getSeries(idAbove)!;
+    const vaultScriptAbove = hexToBytes(sAbove.vaultPkScriptHex);
+
+    // Fragmented vault: two 60k coins (total 120k), while Short payout for 200k @ $52,950.25 with K1=$25k is 94,428 sats > 60k!
+    vaultCoinsAbove = [
+      { txid: "d1".repeat(32), vout: 0, value: 60_000, outpointKey: `${"d1".repeat(32)}:0`, prevTx: fakePrevTx(vaultScriptAbove, 60_000n), assets: [] },
+      { txid: "d2".repeat(32), vout: 0, value: 60_000, outpointKey: `${"d2".repeat(32)}:0`, prevTx: fakePrevTx(vaultScriptAbove, 60_000n), assets: [] },
+    ];
+
+    runner = new NclDeskRunner({
+      catalog,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+      deskPkScript: DESK_VTXO.pkScript,
+      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
+      checkpoint: CHECKPOINT,
+      now: () => nowSec,
+      listScriptCoins: async (sc) => (sc === sAbove.vaultPkScriptHex ? vaultCoinsAbove : []),
+      listDeskCoins: async () =>
+        deskShortAbove > 0n
+          ? [{
+              txid: "d3".repeat(32),
+              vout: 0,
+              value: Number(NCL_CARRIER_SATS),
+              outpointKey: `${"d3".repeat(32)}:0`,
+              prevTx: fakePrevTx(DESK_VTXO.pkScript, NCL_CARRIER_SATS),
+              assets: [{ assetId: sAbove.shortAssetId, amount: deskShortAbove }],
+            }]
+          : [],
+      toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode() }),
+      fetchQuorumFixing: async (s) => (s.seriesId === idAbove ? quorumFixing : null),
+      submitCovenantTx: async (built) => {
+        if (built.signIndexes.length === 0 && built.arkTx.inputsLength === 2) {
+          submittedKinds.push("merge");
+          mergedOnce = true;
+          vaultCoinsAbove = [{
+            txid: "d4".repeat(32),
+            vout: 0,
+            value: 120_000,
+            outpointKey: `${"d4".repeat(32)}:0`,
+            prevTx: fakePrevTx(vaultScriptAbove, 120_000n),
+            assets: [],
+          }];
+          return "d4".repeat(32);
+        }
+        submittedKinds.push("redeemShort");
+        redeemedAbove = true;
+        deskShortAbove = 0n;
+        vaultCoinsAbove = [{
+          txid: "d5".repeat(32),
+          vout: 0,
+          value: 25_572,
+          outpointKey: `${"d5".repeat(32)}:0`,
+          prevTx: fakePrevTx(vaultScriptAbove, 25_572n),
+          assets: [],
+        }];
+        return "d5".repeat(32);
+      },
+      submitReboardIntent: async () => {},
+    });
+
+    // 1. Before expiry + 60, manual trigger returns 409 and runner does nothing
+    const earlyManual = await handler(makeReq("POST", `/v1/ncl/admin/maturity/${idAbove}/redeem`, { adminRole: "write" }));
+    assert.equal(earlyManual?.status, 409);
+    const readManual = await handler(makeReq("POST", `/v1/ncl/admin/maturity/${idAbove}/redeem`, { adminRole: "read" }));
+    assert.equal(readManual?.status, 403);
+
+    // 2. Advance past expiry + 60: runner auto-merges fragmented vault, redeems Short, and records ncl_redemptions!
+    nowSec = expiry + 65;
+    const summary = await runner.tick();
+    assert.equal(summary.redeemedShorts, 1);
+    assert.equal(mergedOnce, true);
+    assert.equal(redeemedAbove, true);
+    assert.deepEqual(submittedKinds, ["merge", "redeemShort"]);
+
+    // Second tick is idempotent (no more Short coins held)
+    const summary2 = await runner.tick();
+    assert.equal(summary2.redeemedShorts, 0);
+    const savedRedemptions = catalog.listRedemptions(idAbove);
+    assert.equal(savedRedemptions.length, 1);
+    assert.equal(savedRedemptions[0]!.txid, "d5".repeat(32));
+    assert.equal(savedRedemptions[0]!.burnedSats, "200000");
+    assert.equal(savedRedemptions[0]!.payoutSats, "94428");
+    assert.equal(savedRedemptions[0]!.oracleIdx1, 1);
+    assert.equal(savedRedemptions[0]!.oracleIdx2, 2);
+
+    // 3. GET /v1/ncl/admin/maturity returns grouped expiry, quorum (1,2), redeemed desk status, and expired_worthless on K1=$60k
+    const matRes = await handler(makeReq("GET", "/v1/ncl/admin/maturity", { adminRole: "read" }));
+    assert.equal(matRes?.status, 200);
+    const matBody = matRes!.body as {
+      expiries: Array<{
+        expiry: number;
+        quorum: { reached: boolean; pair: [number, number] | null; cents: string | null };
+        series: Array<{
+          series_id: string;
+          desk_redemption_status: string;
+          borrower_redemption_status: string;
+          desk_redemptions: Array<{ txid: string }>;
+          long_payout_per_btc_sats: string | null;
+        }>;
+      }>;
+    };
+    assert.equal(matBody.expiries.length, 1);
+    assert.equal(matBody.expiries[0]!.quorum.reached, true);
+    assert.deepEqual(matBody.expiries[0]!.quorum.pair, [1, 2]);
+    const viewAbove = matBody.expiries[0]!.series.find((s) => s.series_id === idAbove)!;
+    const viewBelow = matBody.expiries[0]!.series.find((s) => s.series_id === idBelow)!;
+    assert.equal(viewAbove.desk_redemption_status, "redeemed");
+    assert.equal(viewAbove.desk_redemptions[0]!.txid, "d5".repeat(32));
+    assert.equal(viewAbove.borrower_redemption_status, "pending");
+    assert.equal(viewBelow.long_payout_per_btc_sats, "0");
+    assert.equal(viewBelow.borrower_redemption_status, "expired_worthless");
   } finally {
     catalog.close();
     await rm(dir, { recursive: true, force: true });

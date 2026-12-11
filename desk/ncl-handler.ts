@@ -14,6 +14,7 @@ import {
   type ForwardPoint,
   type SurfacePoint,
 } from "../protocol/deribit.ts";
+import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
 import {
   bindNclExitIntent,
@@ -21,7 +22,7 @@ import {
   bindNclSeries,
   type BoundNclSeries,
 } from "../protocol/ncl-contracts.ts";
-import { NCL_MIN_EMERGENCY_DELAY_S, NCL_MIN_MINT_SATS, nclShortPayoff } from "../protocol/ncl-payoff.ts";
+import { NCL_MIN_EMERGENCY_DELAY_S, NCL_MIN_MINT_SATS, nclLongPayoff, nclShortPayoff } from "../protocol/ncl-payoff.ts";
 import {
   formatNclSeriesSymbol,
   nclSeriesId,
@@ -60,6 +61,41 @@ export type NclSeriesInventory = {
   deskShortSats: bigint;
   deskLongSats: bigint;
   vaultTotalSats: bigint;
+};
+
+export type NclExpiryOracleSlotReport = {
+  slot: 0 | 1 | 2;
+  pubkey: string;
+  url: string | null;
+  status: "signed" | "waiting" | "missing" | "equivocation" | "unreachable" | "not_configured";
+  cents: string | null;
+  diaTime: number | null;
+  error: string | null;
+};
+
+export type NclExpiryMaturityReport = {
+  oracles: [NclExpiryOracleSlotReport, NclExpiryOracleSlotReport, NclExpiryOracleSlotReport];
+  quorum: {
+    reached: boolean;
+    pair: [0 | 1 | 2, 0 | 1 | 2] | null;
+    cents: string | null;
+    diaTime: number | null;
+    diaRawPrice: string | null;
+  };
+};
+
+export type NclLongHolderSummary = {
+  outstandingSats: bigint;
+  holdersCount: number;
+  vaultRemainingSats: bigint;
+};
+
+export type NclSeriesRedeemTriggerResult = {
+  redeemed: number;
+  txids: string[];
+  burnedSats: bigint;
+  payoutSats: bigint;
+  error?: string;
 };
 
 export type NclDeskContext = {
@@ -109,6 +145,15 @@ export type NclDeskContext = {
   getSeriesChainStats?: (series: NclRegisteredSeries) => Promise<NclSeriesChainStats | null>;
   /** Optional batched live indexer inventory per series (desk Short/Long balances + vault sats). */
   getAllSeriesInventory?: () => Promise<Map<string, NclSeriesInventory>>;
+  /** Optional oracle fixing quorum inspection for `GET /v1/ncl/admin/maturity`. */
+  inspectExpiryMaturity?: (
+    expiry: number,
+    expectedOracles: readonly [string, string, string],
+  ) => Promise<NclExpiryMaturityReport>;
+  /** Optional live borrower Long-holder balance & vault remainder query for `GET /v1/ncl/admin/maturity`. */
+  getLongHolderSummary?: (series: NclRegisteredSeries) => Promise<NclLongHolderSummary | null>;
+  /** Optional manual Short redemption trigger for `POST /v1/ncl/admin/maturity/:seriesId/redeem`. */
+  triggerSeriesShortRedeem?: (series: NclRegisteredSeries) => Promise<NclSeriesRedeemTriggerResult>;
 };
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -967,6 +1012,200 @@ export function createNclApiHandler(ctx: NclDeskContext) {
             maturity_btc_at_spot_sats: totalMaturityBtcAtSpot !== null ? totalMaturityBtcAtSpot.toString() : null,
           },
           series: items,
+        },
+      };
+    }
+
+    // 3f. GET /v1/ncl/admin/maturity — Expiries, 3-oracle quorum convergence, Short redemptions, and borrower Longs (read/write)
+    if (method === "GET" && pathname === "/v1/ncl/admin/maturity") {
+      const denied = requireAdmin(req, "read");
+      if (denied) return denied;
+      const now = nowSec();
+      const includeUpcoming =
+        searchParams.get("include_upcoming") !== "0" && searchParams.get("include_upcoming") !== "false";
+
+      const allSeries = ctx.catalog.listSeries();
+      const byExpiry = new Map<number, NclRegisteredSeries[]>();
+      for (const s of allSeries) {
+        const exp = Number(s.expiry);
+        if (!includeUpcoming && now < exp) continue;
+        const list = byExpiry.get(exp);
+        if (list) list.push(s);
+        else byExpiry.set(exp, [s]);
+      }
+
+      const inventoryMap = ctx.getAllSeriesInventory
+        ? await ctx.getAllSeriesInventory().catch(() => null)
+        : null;
+
+      const sortedExpiries = [...byExpiry.keys()].sort((a, b) => a - b);
+      const expiries = [];
+      for (const expiry of sortedExpiries) {
+        const group = byExpiry.get(expiry)!;
+        const matured = now >= expiry;
+        const fixingWindowClosed = now >= expiry + Number(FIX_EXPIRY_LAG);
+        const rep = group[0]!;
+        const expectedOracles: readonly [string, string, string] = [rep.oraclePk, rep.oracleB, rep.oracleC];
+
+        let oracleReport: NclExpiryMaturityReport;
+        if (fixingWindowClosed && ctx.inspectExpiryMaturity) {
+          oracleReport = await ctx.inspectExpiryMaturity(expiry, expectedOracles);
+        } else {
+          oracleReport = {
+            oracles: [0, 1, 2].map((slot) => ({
+              slot: slot as 0 | 1 | 2,
+              pubkey: expectedOracles[slot]!,
+              url: null,
+              status: matured ? "waiting" : "not_configured",
+              cents: null,
+              diaTime: null,
+              error: null,
+            })) as [NclExpiryOracleSlotReport, NclExpiryOracleSlotReport, NclExpiryOracleSlotReport],
+            quorum: { reached: false, pair: null, cents: null, diaTime: null, diaRawPrice: null },
+          };
+        }
+
+        const quorumCents = oracleReport.quorum.reached && oracleReport.quorum.cents
+          ? BigInt(oracleReport.quorum.cents)
+          : null;
+
+        const seriesViews = await Promise.all(
+          group.map(async (s) => {
+            const inv = inventoryMap?.get(s.seriesId) ?? null;
+            const redemptions = ctx.catalog.listRedemptions(s.seriesId);
+            const redeemedSats = redemptions.reduce((sum, r) => sum + BigInt(r.burnedSats), 0n);
+            const deskShortHeldSats = inv ? inv.deskShortSats : ctx.catalog.seriesAccountingStats(s.seriesId, now).sqliteNetShortSats;
+            const shortPerBtc = quorumCents
+              ? nclShortPayoff({ price: quorumCents, strike1: s.strike1, strike2: s.strike2, qty: 100_000_000n })
+              : null;
+            const longPerBtc = quorumCents
+              ? nclLongPayoff({ price: quorumCents, strike1: s.strike1, strike2: s.strike2, qty: 100_000_000n })
+              : null;
+
+            let deskStatus: "not_matured" | "waiting_quorum" | "ready" | "partial" | "redeemed" | "none_held";
+            if (!matured) {
+              deskStatus = "not_matured";
+            } else if (deskShortHeldSats === 0n && redeemedSats === 0n) {
+              deskStatus = "none_held";
+            } else if (deskShortHeldSats === 0n && redeemedSats > 0n) {
+              deskStatus = "redeemed";
+            } else if (!oracleReport.quorum.reached) {
+              deskStatus = "waiting_quorum";
+            } else if (redeemedSats > 0n) {
+              deskStatus = "partial";
+            } else {
+              deskStatus = "ready";
+            }
+
+            const longSummary = matured && ctx.getLongHolderSummary
+              ? await ctx.getLongHolderSummary(s).catch(() => null)
+              : null;
+            const borrowerLongOutstanding = longSummary ? longSummary.outstandingSats : 0n;
+            const borrowerLongHolders = longSummary ? longSummary.holdersCount : 0;
+            const vaultRemainingSats = longSummary ? longSummary.vaultRemainingSats : (inv ? inv.vaultTotalSats : 0n);
+
+            let borrowerStatus: "not_matured" | "waiting_quorum" | "expired_worthless" | "pending" | "redeemed";
+            if (!matured) {
+              borrowerStatus = "not_matured";
+            } else if (!oracleReport.quorum.reached) {
+              borrowerStatus = "waiting_quorum";
+            } else if (longPerBtc === 0n) {
+              borrowerStatus = "expired_worthless";
+            } else if (borrowerLongOutstanding > 0n) {
+              borrowerStatus = "pending";
+            } else {
+              borrowerStatus = "redeemed";
+            }
+
+            return {
+              series_id: s.seriesId,
+              symbol: s.symbol,
+              strike1: s.strike1.toString(),
+              strike2: s.strike2.toString(),
+              short_payout_per_btc_sats: shortPerBtc !== null ? shortPerBtc.toString() : null,
+              long_payout_per_btc_sats: longPerBtc !== null ? longPerBtc.toString() : null,
+              desk_short_held_sats: deskShortHeldSats.toString(),
+              desk_short_redeemed_sats: redeemedSats.toString(),
+              desk_redemption_status: deskStatus,
+              desk_redemptions: redemptions.map((r) => ({
+                txid: r.txid,
+                burned_sats: r.burnedSats,
+                payout_sats: r.payoutSats,
+                settlement_cents: r.settlementCents,
+                quorum_pair: [r.oracleIdx1, r.oracleIdx2] as [number, number],
+                redeemed_at: r.redeemedAt,
+              })),
+              borrower_long_outstanding_sats: borrowerLongOutstanding.toString(),
+              borrower_long_holders: borrowerLongHolders,
+              vault_remaining_sats: vaultRemainingSats.toString(),
+              borrower_redemption_status: borrowerStatus,
+            };
+          }),
+        );
+
+        expiries.push({
+          expiry,
+          matured,
+          fixing_window_closed: fixingWindowClosed,
+          oracles: oracleReport.oracles.map((o) => ({
+            slot: o.slot,
+            pubkey: o.pubkey,
+            url: o.url,
+            status: o.status,
+            cents: o.cents,
+            dia_time: o.diaTime,
+            error: o.error,
+          })),
+          quorum: {
+            reached: oracleReport.quorum.reached,
+            pair: oracleReport.quorum.pair,
+            cents: oracleReport.quorum.cents,
+            dia_time: oracleReport.quorum.diaTime,
+            dia_raw_price: oracleReport.quorum.diaRawPrice,
+          },
+          series: seriesViews,
+        });
+      }
+
+      return {
+        status: 200,
+        body: {
+          generated_at: now,
+          expiries,
+        },
+      };
+    }
+
+    // 3g. POST /v1/ncl/admin/maturity/:seriesId/redeem — Manual trigger for desk Short redemption (write admin only)
+    const redeemMatch = /^\/v1\/ncl\/admin\/maturity\/([0-9a-f]{16})\/redeem$/.exec(pathname);
+    if (method === "POST" && redeemMatch) {
+      const denied = requireAdmin(req, "write");
+      if (denied) return denied;
+      if (!ctx.triggerSeriesShortRedeem) {
+        return { status: 501, body: { error: "maturity short redemption not configured" } };
+      }
+      const series = ctx.catalog.getSeries(redeemMatch[1]!);
+      if (!series) return { status: 404, body: { error: "series not found" } };
+      const out = await ctx.triggerSeriesShortRedeem(series);
+      const status =
+        out.redeemed > 0
+          ? 200
+          : out.error === "series not matured" || out.error === "2-of-3 oracle quorum unavailable"
+            ? 409
+            : out.error
+              ? 500
+              : 200;
+      return {
+        status,
+        body: {
+          series_id: series.seriesId,
+          symbol: series.symbol,
+          redeemed: out.redeemed > 0,
+          redeemed_count: out.redeemed,
+          txids: out.txids,
+          burned_sats: out.burnedSats.toString(),
+          payout_sats: out.payoutSats.toString(),
+          ...(out.error ? { error: out.error } : {}),
         },
       };
     }

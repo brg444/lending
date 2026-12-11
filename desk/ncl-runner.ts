@@ -2,6 +2,7 @@ import type { CSVMultisigTapscript } from "@arkade-os/sdk";
 
 import { DUST_SATS } from "../protocol/constants.ts";
 import type { Built, SignedSpend } from "../protocol/cospend.ts";
+import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
 import { hexToBytes } from "../protocol/hex.ts";
 import {
   bindNclExitIntent,
@@ -12,13 +13,17 @@ import {
   buildNclReboardProof,
   type NclReboardLeg,
 } from "../protocol/ncl-executor.ts";
+import { nclShortPayoff } from "../protocol/ncl-payoff.ts";
 import {
   buildNclAtomicOpen,
   buildNclExitFill,
   buildNclVaultBurn,
+  buildNclVaultMerge,
+  buildNclVaultRedeem,
   NCL_CARRIER_SATS,
   type AssetCoin,
 } from "../protocol/ncl-tx.ts";
+import type { NclQuorumFixing } from "../settle/oracle.ts";
 import {
   type NclCatalog,
   type NclExitQuoteRow,
@@ -73,6 +78,8 @@ export type NclRunnerDeps = {
   submitCovenantTx: (built: Built) => Promise<string>;
   /** Submit a BIP-322 v2 `register` renewal intent (`emulator.submitIntent`). */
   submitReboardIntent: (built: ReturnType<typeof buildNclReboardProof>) => Promise<void>;
+  /** Fetch a verified 2-of-3 oracle fixing quorum for a matured series (enables automated `redeemShort`). */
+  fetchQuorumFixing?: (series: NclRegisteredSeries) => Promise<NclQuorumFixing | null>;
   /** Skip VTXO runway checks in offline unit tests only. */
   skipRunwayCheck?: boolean;
   log?: (msg: string) => void;
@@ -82,10 +89,19 @@ export type NclTickSummary = {
   openFilled: number;
   exitFilled: number;
   burnedSeries: number;
+  redeemedShorts: number;
   renewedCoins: number;
   urgentAlerts: number;
   openExpired: number;
   exitExpired: number;
+};
+
+export type NclSeriesRedeemResult = {
+  redeemed: number;
+  txids: string[];
+  burnedSats: bigint;
+  payoutSats: bigint;
+  error?: string;
 };
 
 function coinAssetAmount(coin: AssetCoin, assetId: string): bigint {
@@ -195,7 +211,16 @@ export class NclDeskRunner {
   /** Run one serialized housekeeping tick (safe to call from a 10s interval). */
   async tick(): Promise<NclTickSummary> {
     if (this.running) {
-      return { openFilled: 0, exitFilled: 0, burnedSeries: 0, renewedCoins: 0, urgentAlerts: 0, openExpired: 0, exitExpired: 0 };
+      return {
+        openFilled: 0,
+        exitFilled: 0,
+        burnedSeries: 0,
+        redeemedShorts: 0,
+        renewedCoins: 0,
+        urgentAlerts: 0,
+        openExpired: 0,
+        exitExpired: 0,
+      };
     }
     this.running = true;
     try {
@@ -204,11 +229,13 @@ export class NclDeskRunner {
       const openFilled = await this.fillFundedOpenQuotes(now);
       const exitFilled = await this.fillFundedExitQuotes(now);
       const burnedSeries = await this.rebalancePairedTokens();
+      const redeemedShorts = await this.redeemMaturedShorts(now);
       const renewal = await this.renewExpiringSeriesVtxos(now);
       return {
         openFilled,
         exitFilled,
         burnedSeries,
+        redeemedShorts,
         renewedCoins: renewal.renewedCoins,
         urgentAlerts: renewal.urgentAlerts,
         openExpired,
@@ -654,6 +681,198 @@ export class NclDeskRunner {
       }
     }
     return burnedCount;
+  }
+
+  /**
+   * Compute the largest Short burn quantity `<= maxQty` whose `nclShortPayoff` fits inside `maxVaultSats`.
+   * Returns `0n` when even the maximum affordable burn yields `<= DUST_SATS`.
+   */
+  private maxAffordableShortBurnQty(series: NclRegisteredSeries, priceCents: bigint, maxQty: bigint, maxVaultSats: bigint): bigint {
+    let lo = 1n;
+    let hi = maxQty;
+    let best = 0n;
+    while (lo <= hi) {
+      const mid = (lo + hi) / 2n;
+      const pay = nclShortPayoff({ price: priceCents, strike1: series.strike1, strike2: series.strike2, qty: mid });
+      if (pay <= maxVaultSats) {
+        best = mid;
+        lo = mid + 1n;
+      } else {
+        hi = mid - 1n;
+      }
+    }
+    if (best <= 0n) return 0n;
+    const pay = nclShortPayoff({ price: priceCents, strike1: series.strike1, strike2: series.strike2, qty: best });
+    return pay > DUST_SATS ? best : 0n;
+  }
+
+  /**
+   * Redeem the desk's Short tokens on one matured series via 2-of-3 oracle quorum `NclVaultV1.redeemShort()`.
+   * Consolidates fragmented pure-BTC vault VTXOs via permissionless 2-to-1 `NclVaultV1.merge()` when needed.
+   */
+  async redeemSeriesShorts(series: NclRegisteredSeries, now = this.nowSec()): Promise<NclSeriesRedeemResult> {
+    if (now < Number(series.expiry) + Number(FIX_EXPIRY_LAG)) {
+      return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "series not matured" };
+    }
+    if (!this.deps.fetchQuorumFixing) {
+      return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "quorum fixing fetcher not configured" };
+    }
+
+    const deskCoins = await this.deps.listDeskCoins();
+    const shortCoins = deskCoins
+      .filter(
+        (c) =>
+          c.assets?.length === 1
+          && c.assets[0]!.assetId === series.shortAssetId
+          && c.assets[0]!.amount > 0n,
+      )
+      .sort((a, b) => (b.assets![0]!.amount > a.assets![0]!.amount ? 1 : -1));
+    if (shortCoins.length === 0) {
+      return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n };
+    }
+
+    const quorum = await this.deps.fetchQuorumFixing(series).catch(() => null);
+    if (!quorum) {
+      return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "2-of-3 oracle quorum unavailable" };
+    }
+
+    const bound = this.boundSeries(series);
+    const loadVaultCoins = async () =>
+      (await this.deps.listScriptCoins(series.vaultPkScriptHex))
+        .filter((c) => isPureBtcCoin(c) && BigInt(c.value) > DUST_SATS)
+        .sort((a, b) => (BigInt(b.value) > BigInt(a.value) ? 1 : -1));
+
+    let vaultCoins = await loadVaultCoins();
+    if (vaultCoins.length === 0) {
+      return { redeemed: 0, txids: [], burnedSats: 0n, payoutSats: 0n, error: "no spendable vault coins" };
+    }
+
+    // Opportunistically consolidate fragmented vault VTXOs via permissionless merge when largest coin is too small.
+    const largestShortAmt = shortCoins[0]!.assets![0]!.amount;
+    const largestDesiredPayout = nclShortPayoff({
+      price: quorum.fixing.cents,
+      strike1: series.strike1,
+      strike2: series.strike2,
+      qty: largestShortAmt,
+    });
+    for (let merges = 0; merges < 4 && vaultCoins.length >= 2 && BigInt(vaultCoins[0]!.value) < largestDesiredPayout; merges++) {
+      try {
+        const mergeBuilt = buildNclVaultMerge({
+          series: bound,
+          coinA: vaultCoins[0]!,
+          coinB: vaultCoins[1]!,
+          checkpoint: this.deps.checkpoint,
+        });
+        const mergeTxid = await this.deps.submitCovenantTx(mergeBuilt);
+        this.log(`ncl vault merge series=${series.symbol} txid=${mergeTxid}`);
+        vaultCoins = await loadVaultCoins();
+      } catch (err) {
+        this.log(`ncl vault merge skipped series=${series.symbol}: ${err instanceof Error ? err.message : String(err)}`);
+        break;
+      }
+    }
+
+    const txids: string[] = [];
+    let burnedTotal = 0n;
+    let payoutTotal = 0n;
+    let lastError: string | undefined;
+
+    for (const shortCoin of shortCoins) {
+      if (vaultCoins.length === 0) break;
+      const shortAmt = shortCoin.assets![0]!.amount;
+      const fullPayout = nclShortPayoff({
+        price: quorum.fixing.cents,
+        strike1: series.strike1,
+        strike2: series.strike2,
+        qty: shortAmt,
+      });
+      if (fullPayout <= DUST_SATS) continue;
+
+      const vaultCoin = vaultCoins.find((v) => BigInt(v.value) >= fullPayout) ?? vaultCoins[0]!;
+      const burnQty =
+        BigInt(vaultCoin.value) >= fullPayout
+          ? shortAmt
+          : this.maxAffordableShortBurnQty(series, quorum.fixing.cents, shortAmt, BigInt(vaultCoin.value));
+      if (burnQty <= 0n) continue;
+
+      const payout = nclShortPayoff({
+        price: quorum.fixing.cents,
+        strike1: series.strike1,
+        strike2: series.strike2,
+        qty: burnQty,
+      });
+      if (payout <= 0n) continue;
+
+      try {
+        const built = buildNclVaultRedeem({
+          series: bound,
+          side: "short",
+          vaultCoin,
+          tokenSpends: [this.deps.toDeskSignedSpend(shortCoin)],
+          tokenInputs: [{ tokenSpendIndex: 0, amount: shortAmt }],
+          burnQty,
+          fixing: {
+            price: quorum.fixing.price,
+            time: BigInt(quorum.fixing.time),
+            nonce: quorum.fixing.nonce,
+            intentExpiry: BigInt(quorum.fixing.intentExpiry),
+            sig: quorum.fixing.sig,
+          },
+          quorum: [
+            { idx: quorum.oracleIdx1, sig: quorum.oracleSig1 },
+            { idx: quorum.oracleIdx2, sig: quorum.oracleSig2 },
+          ],
+          recipientPkScript: this.deps.deskPkScript,
+          tokenChangePkScript: this.deps.deskPkScript,
+          checkpoint: this.deps.checkpoint,
+        });
+        const txid = await this.deps.submitCovenantTx(built);
+        this.deps.catalog.insertRedemption({
+          txid,
+          seriesId: series.seriesId,
+          side: "short",
+          burnedSats: burnQty.toString(),
+          payoutSats: payout.toString(),
+          settlementCents: quorum.fixing.cents.toString(),
+          diaTime: quorum.fixing.time,
+          oracleIdx1: quorum.oracleIdx1,
+          oracleIdx2: quorum.oracleIdx2,
+          redeemedAt: now,
+        });
+        txids.push(txid);
+        burnedTotal += burnQty;
+        payoutTotal += payout;
+        this.log(
+          `ncl short redeemed series=${series.symbol} burned=${burnQty} payout=${payout} quorum=(${quorum.oracleIdx1},${quorum.oracleIdx2}) txid=${txid}`,
+        );
+        vaultCoins = await loadVaultCoins().catch(() => []);
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        this.log(`ncl short redeem failed series=${series.symbol}: ${lastError}`);
+      }
+    }
+
+    return {
+      redeemed: txids.length,
+      txids,
+      burnedSats: burnedTotal,
+      payoutSats: payoutTotal,
+      ...(lastError && txids.length === 0 ? { error: lastError } : {}),
+    };
+  }
+
+  /** Automatically redeem the desk's Short tokens across all matured series once 2-of-3 quorum is available. */
+  async redeemMaturedShorts(now = this.nowSec()): Promise<number> {
+    if (!this.deps.fetchQuorumFixing) return 0;
+    const matured = this.deps.catalog
+      .listSeries()
+      .filter((s) => now >= Number(s.expiry) + Number(FIX_EXPIRY_LAG));
+    let total = 0;
+    for (const series of matured) {
+      const res = await this.redeemSeriesShorts(series, now);
+      total += res.redeemed;
+    }
+    return total;
   }
 
   private async submitReboardGroup(

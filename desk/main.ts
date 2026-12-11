@@ -52,7 +52,15 @@ import { verifyNclSeriesLive } from "../protocol/ncl-contracts.ts";
 import { intentV2Program, optionVaultArtifactFor } from "../protocol/option-programs.ts";
 import { openSqliteStorage, revision, writeJsonFile } from "../protocol/sqlite-storage.ts";
 import { virtualTxsById } from "../protocol/virtual-txs.ts";
-import { fetchOracleFixing, fetchOracleStatus, parseOracleKey, parseOracleLatest, serviceOrigin, type OracleLatest } from "../settle/oracle.ts";
+import {
+  fetchNclQuorumFixing,
+  fetchOracleFixing,
+  fetchOracleStatus,
+  parseOracleKey,
+  parseOracleLatest,
+  serviceOrigin,
+  type OracleLatest,
+} from "../settle/oracle.ts";
 import { duePositions, settlementPositions, termsFor as watchTermsFor } from "../settle/positions.ts";
 import { Progress } from "../settle/progress.ts";
 import { reboardOptionVault, refundOptionQuote, settleOptionQuote, settleOptionWithFallback } from "../settle/vault.ts";
@@ -65,7 +73,12 @@ import { finalizeDeskSpends, pendingOutpoints, settleEmulatorTx } from "./finali
 import { adverseOptionSpotAndFair, coinOutlives, optionFillAllowed, optionSpot } from "./guards.ts";
 import { maintainDeskCoins } from "./maintain.ts";
 import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
-import { createNclApiHandler, type NclSeriesInventory } from "./ncl-handler.ts";
+import {
+  createNclApiHandler,
+  type NclExpiryMaturityReport,
+  type NclExpiryOracleSlotReport,
+  type NclSeriesInventory,
+} from "./ncl-handler.ts";
 import {
   NCL_DEFAULT_RENEWAL_WINDOW_S,
   NclDeskRunner,
@@ -1006,6 +1019,102 @@ if (!Number.isInteger(nclRenewalWindowS) || nclRenewalWindowS < 3_600) {
   throw new Error("NCL_RENEWAL_WINDOW_S must be an integer >= 3600");
 }
 
+function oracleUrlsForTriad(expectedOracles: readonly [string, string, string]): [string | null, string | null, string | null] {
+  return [
+    oracleUrl,
+    backupOracleUrls[0] ?? null,
+    backupOracleUrls[1] ?? null,
+  ];
+}
+
+const cachedExpiryMaturity = new Map<string, { at: number; report: NclExpiryMaturityReport }>();
+async function inspectNclExpiryMaturity(
+  expiry: number,
+  expectedOracles: readonly [string, string, string],
+): Promise<NclExpiryMaturityReport> {
+  const key = `${expiry}:${expectedOracles.join(",")}`;
+  const cached = cachedExpiryMaturity.get(key);
+  const nowMs = Date.now();
+  if (cached && (cached.report.quorum.reached || nowMs - cached.at < 15_000)) {
+    return cached.report;
+  }
+  const urls = oracleUrlsForTriad(expectedOracles);
+  const fetched = await fetchNclQuorumFixing(urls, expiry, expectedOracles, AbortSignal.timeout(8_000));
+  const oracles = [0, 1, 2].map((slot) => {
+    const f = fetched.fixings[slot];
+    const err = fetched.errors[slot];
+    const u = urls[slot];
+    let status: NclExpiryOracleSlotReport["status"];
+    if (!u) status = "not_configured";
+    else if (f) status = "signed";
+    else if (err && /equivocation/i.test(err)) status = "equivocation";
+    else if (err && /waiting|425|before expiry/i.test(err)) status = "waiting";
+    else if (err && /no sample|404/i.test(err)) status = "missing";
+    else status = "unreachable";
+    return {
+      slot: slot as 0 | 1 | 2,
+      pubkey: expectedOracles[slot]!,
+      url: u,
+      status,
+      cents: f ? f.cents.toString() : null,
+      diaTime: f ? f.time : null,
+      error: err,
+    };
+  }) as [NclExpiryOracleSlotReport, NclExpiryOracleSlotReport, NclExpiryOracleSlotReport];
+
+  const report: NclExpiryMaturityReport = {
+    oracles,
+    quorum: fetched.quorum
+      ? {
+          reached: true,
+          pair: [fetched.quorum.oracleIdx1, fetched.quorum.oracleIdx2],
+          cents: fetched.quorum.fixing.cents.toString(),
+          diaTime: fetched.quorum.fixing.time,
+          diaRawPrice: fetched.quorum.fixing.price.toString(),
+        }
+      : { reached: false, pair: null, cents: null, diaTime: null, diaRawPrice: null },
+  };
+  cachedExpiryMaturity.set(key, { at: nowMs, report });
+  return report;
+}
+
+async function queryLongHolderSummary(series: { longAssetId: string; vaultPkScriptHex: string }) {
+  const holdersByScript = new Map<string, bigint>();
+  let pageIdx = 1;
+  for (;;) {
+    const url = `${arkUrl.replace(/\/+$/, "")}/v1/indexer/vtxos?assetIds=${encodeURIComponent(series.longAssetId)}&spendableOnly=true&page.size=200&page.index=${pageIdx}`;
+    const httpRes = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    if (!httpRes.ok) throw new Error(`indexer long-asset query failed (${httpRes.status})`);
+    const body = (await httpRes.json()) as {
+      vtxos?: { script?: string; assets?: { assetId?: string; amount?: string | number }[] }[];
+      page?: { current?: number; next?: number; total?: number };
+    };
+    for (const v of body.vtxos ?? []) {
+      const sc = String(v.script ?? "").toLowerCase();
+      if (!sc || sc === deskScriptHex.toLowerCase()) continue;
+      for (const a of v.assets ?? []) {
+        if (a.assetId?.toLowerCase() === series.longAssetId.toLowerCase()) {
+          const amt = BigInt(a.amount ?? 0);
+          if (amt > 0n) holdersByScript.set(sc, (holdersByScript.get(sc) ?? 0n) + amt);
+        }
+      }
+    }
+    const current = Number(body.page?.current ?? pageIdx);
+    const total = Number(body.page?.total ?? pageIdx);
+    if (!(current < total) || pageIdx >= 50) break;
+    pageIdx = Number(body.page?.next ?? pageIdx + 1);
+  }
+  const vaultCoins = await listIndexedVtxosMeta([series.vaultPkScriptHex]);
+  const vaultRemainingSats = vaultCoins.filter((c) => c.assets.length === 0).reduce((s, c) => s + c.value, 0n);
+  let outstandingSats = 0n;
+  for (const amt of holdersByScript.values()) outstandingSats += amt;
+  return {
+    outstandingSats,
+    holdersCount: holdersByScript.size,
+    vaultRemainingSats,
+  };
+}
+
 const nclRunner = nclCatalog
   ? new NclDeskRunner({
       catalog: nclCatalog,
@@ -1057,6 +1166,16 @@ const nclRunner = nclCatalog
           proof: base64.encode(proof.proofTx.toPSBT()),
           message: proof.message,
         });
+      },
+      fetchQuorumFixing: async (series) => {
+        const expected: readonly [string, string, string] = [series.oraclePk, series.oracleB, series.oracleC];
+        const res = await fetchNclQuorumFixing(
+          oracleUrlsForTriad(expected),
+          Number(series.expiry),
+          expected,
+          AbortSignal.timeout(8_000),
+        );
+        return res.quorum;
       },
       log: (msg) => console.log(msg),
     })
@@ -1124,6 +1243,9 @@ const handleNclApi = nclCatalog
           }
         : undefined,
       getAllSeriesInventory: () => loadAllNclSeriesInventory(),
+      inspectExpiryMaturity: (expiry, expectedOracles) => inspectNclExpiryMaturity(expiry, expectedOracles),
+      getLongHolderSummary: (series) => queryLongHolderSummary(series),
+      triggerSeriesShortRedeem: nclRunner ? (series) => nclRunner.redeemSeriesShorts(series) : undefined,
       verifySeriesLive: async (series) => {
         const audit = await verifyNclSeriesLive({
           indexer: {
