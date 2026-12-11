@@ -26,6 +26,8 @@ export type State = {
   selectedExpiry: number | null;
   /** Exposure: expiry filter (0 = all). */
   expiryFilter: number;
+  /** Exposure: the series table or the stress test, one at a time so each gets the full height. */
+  exposureTab: "series" | "stress";
   /** Page index per paged table, and rows that fit per table. */
   page: Record<string, number>;
   fit: Record<string, number>;
@@ -45,6 +47,7 @@ export function initialState(route: Route, demo: boolean): State {
     selectedEventId: null,
     selectedExpiry: null,
     expiryFilter: 0,
+    exposureTab: "series",
     page: {},
     fit: {},
   };

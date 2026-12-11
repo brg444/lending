@@ -5,7 +5,6 @@ import { h } from "./dom.ts";
 import { ago } from "./format.ts";
 import { header, healthStrip } from "./shell.ts";
 import { initialState, ROUTES, type Route, type State } from "./state.ts";
-import { rowsThatFit } from "./table.ts";
 import type { Actions } from "./views/actions.ts";
 import { exposureView } from "./views/exposure.ts";
 import { liquidityView } from "./views/liquidity.ts";
@@ -130,13 +129,13 @@ function render(): void {
   requestAnimationFrame(fitTables);
 }
 
-/** Measure each paged table's panel and re-render once if a different number of rows fits. */
+/** Measure each paged table's panel and re-render once if its height changed. */
 function fitTables(): void {
   let changed = false;
   const fit = { ...state.fit };
   root.querySelectorAll<HTMLElement>("[data-fit]").forEach((el) => {
     const key = el.dataset.fit!;
-    const n = rowsThatFit(el.clientHeight);
+    const n = el.clientHeight;
     if (fit[key] !== n) {
       fit[key] = n;
       changed = true;

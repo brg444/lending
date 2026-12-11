@@ -68,7 +68,7 @@ export function exposureView(state: State, act: Actions): HTMLElement {
     columns,
     rows,
     page: state.page.series ?? 0,
-    fit: state.fit.series ?? 6,
+    fit: state.fit.series ?? 0,
     empty: ex ? "No series with open exposure." : "Loading…",
     caption: "Exposure by series",
     rowKey: (s) => s.series_id,
@@ -81,7 +81,17 @@ export function exposureView(state: State, act: Actions): HTMLElement {
     h(
       "div",
       { class: "title-row" },
-      h("h1", null, "Exposure"),
+      h(
+        "div",
+        { class: "title-left" },
+        h("h1", null, "Exposure"),
+        h(
+          "div",
+          { class: "seg", role: "group", "aria-label": "View" },
+          h("button", { type: "button", "aria-pressed": String(state.exposureTab === "series"), onclick: () => act.set({ exposureTab: "series" }) }, "By series"),
+          h("button", { type: "button", "aria-pressed": String(state.exposureTab === "stress"), onclick: () => act.set({ exposureTab: "stress" }) }, "Stress test"),
+        ),
+      ),
       h(
         "div",
         { class: "seg", role: "group", "aria-label": "Expiry" },
@@ -105,8 +115,9 @@ export function exposureView(state: State, act: Actions): HTMLElement {
           )
         : tile("First series to lose money", "–", "No open loans"),
     ),
-    h("section", { class: "panel-plain grow", "aria-label": "Series" }, table),
-    h("div", { class: "split fixed" }, stress(book, advanced, spot), atMaturity(book, atSpot, spot)),
+    state.exposureTab === "series"
+      ? h("section", { class: "panel-plain grow", "aria-label": "Series" }, table)
+      : h("div", { class: "split fixed" }, stress(book, advanced, spot), atMaturity(book, atSpot, spot)),
   );
 }
 

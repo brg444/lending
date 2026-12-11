@@ -174,7 +174,7 @@ function expiryDetail(e: MaturityExpiry, now: number, state: State, act: Actions
         columns: cols,
         rows: e.series,
         page: state.page.mseries ?? 0,
-        fit: state.fit.mseries ?? 5,
+        fit: state.fit.mseries ?? 0,
         empty: "No series on this expiry.",
         caption: "Series settling on this expiry",
         rowKey: (s) => s.series_id,

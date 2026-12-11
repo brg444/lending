@@ -20,6 +20,7 @@ export type PagedTableOpts<R> = {
   columns: Column<R>[];
   rows: R[];
   page: number;
+  /** Measured height of the table's panel in px (0 until measured). */
   fit: number;
   empty: string;
   caption: string;
@@ -34,7 +35,7 @@ export type PagedTableOpts<R> = {
  * so every view holds to the fit-the-viewport rule.
  */
 export function pagedTable<R>(o: PagedTableOpts<R>): HTMLElement {
-  const perPage = Math.max(1, o.fit);
+  const perPage = rowsPerPage(o.fit, o.rows.length);
   const pages = Math.max(1, Math.ceil(o.rows.length / perPage));
   const page = Math.min(Math.max(0, o.page), pages - 1);
   const slice = o.rows.slice(page * perPage, page * perPage + perPage);
@@ -110,7 +111,13 @@ export function pagedTable<R>(o: PagedTableOpts<R>): HTMLElement {
   return h("div", { class: "fill", "data-fit": o.key, "data-pager": pages > 1 ? "1" : "0" }, h("div", { class: "tbl" }, table), pager);
 }
 
-/** Rows that fit a measured panel height, leaving room for the head and a pager. */
-export function rowsThatFit(panelHeight: number): number {
-  return Math.max(3, Math.floor((panelHeight - HEAD_HEIGHT - PAGER_HEIGHT) / ROW_HEIGHT));
+/**
+ * Rows per page for a panel of `panelHeight` px. When every row fits there is no pager; otherwise room is
+ * kept for the pager so it is never pushed out of view. Never more rows than fit, so nothing is clipped.
+ */
+export function rowsPerPage(panelHeight: number, rowCount: number): number {
+  if (panelHeight <= 0) return 6;
+  const withoutPager = Math.floor((panelHeight - HEAD_HEIGHT) / ROW_HEIGHT);
+  if (rowCount <= withoutPager) return Math.max(1, withoutPager);
+  return Math.max(1, Math.floor((panelHeight - HEAD_HEIGHT - PAGER_HEIGHT) / ROW_HEIGHT));
 }

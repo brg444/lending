@@ -109,7 +109,7 @@ export function quotesView(state: State, act: Actions): HTMLElement {
     columns,
     rows: events,
     page: state.page.events ?? 0,
-    fit: state.fit.events ?? 10,
+    fit: state.fit.events ?? 0,
     empty: q ? "No quote activity in this window." : "Loading…",
     caption: "Quote events, newest first",
     rowKey: (e) => String(e.id),
