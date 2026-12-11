@@ -4,14 +4,17 @@ import path from "node:path";
 
 import {
   arkade,
+  asset,
   DefaultVtxo,
   RestArkProvider,
   RestEmulatorProvider,
   RestIndexerProvider,
   SingleKey,
+  Transaction,
   Wallet,
 } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { base64 } from "@scure/base";
 
 import {
   DEFAULT_COLLATERAL_MAX_ADVANCE_CENTS,
@@ -45,8 +48,10 @@ import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
 import { assertDeskStartupConfig } from "../protocol/mainnet-guards.ts";
 import { parseWire, type OptionPosition, type QuoteLimits } from "../protocol/messages.ts";
 import { assertNetworkMatch, networkProfile } from "../protocol/network.ts";
+import { verifyNclSeriesLive } from "../protocol/ncl-contracts.ts";
 import { intentV2Program, optionVaultArtifactFor } from "../protocol/option-programs.ts";
 import { openSqliteStorage, revision, writeJsonFile } from "../protocol/sqlite-storage.ts";
+import { virtualTxsById } from "../protocol/virtual-txs.ts";
 import { fetchOracleFixing, fetchOracleStatus, parseOracleKey, parseOracleLatest, serviceOrigin, type OracleLatest } from "../settle/oracle.ts";
 import { duePositions, settlementPositions, termsFor as watchTermsFor } from "../settle/positions.ts";
 import { Progress } from "../settle/progress.ts";
@@ -56,9 +61,12 @@ import { Book, hasOracle, outlay, pageQuotes, quoteCounts, type QuoteFilter, typ
 import { CloseCoordinator, fetchClosedVaultTxid, fetchLiveVaultPrev, type CloseDeskContext } from "./close.ts";
 import { countFill, countQuote, emptyHour, hourLine, msUntilNextHour } from "./digest.ts";
 import { fillQuote, type OptionFillVerdict } from "./fill.ts";
-import { finalizeDeskSpends, pendingOutpoints } from "./finalize.ts";
+import { finalizeDeskSpends, pendingOutpoints, settleEmulatorTx } from "./finalize.ts";
 import { adverseOptionSpotAndFair, coinOutlives, optionFillAllowed, optionSpot } from "./guards.ts";
 import { maintainDeskCoins } from "./maintain.ts";
+import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
+import { createNclApiHandler } from "./ncl-handler.ts";
+import { NclDeskRunner, type NclIndexedCoin } from "./ncl-runner.ts";
 import { AsyncMutex, RfqLimiter } from "./rate-limit.ts";
 import { processRfqRequest, resolveVolPairForKind } from "./rfq-handler.ts";
 import { spotCents } from "./spot.ts";
@@ -289,6 +297,17 @@ function deskExecutor(): Promise<Executor | undefined> {
 }
 
 const book = await Book.open(dataDir);
+const nclEnabled = process.env.NCL_ENABLED !== "0" && process.env.NCL_ENABLED?.trim().toLowerCase() !== "false";
+const nclCatalog = nclEnabled ? await openNclCatalog(dataDir) : null;
+const nclLanePool = new NclLanePool();
+const nclUsdAssetId = process.env.NCL_USD_ASSET_ID?.trim() || null;
+if (nclUsdAssetId) asset.AssetId.fromString(nclUsdAssetId);
+const nclUsdDecimals = process.env.NCL_USD_DECIMALS?.trim() ? Number(process.env.NCL_USD_DECIMALS) : 2;
+if (!Number.isInteger(nclUsdDecimals) || nclUsdDecimals < 2 || nclUsdDecimals > 18) {
+  throw new Error("NCL_USD_DECIMALS must be an integer in [2, 18]");
+}
+const nclBackupPkA = optionalXOnlyHexEnv("BACKUP_A_PUBKEY") ?? backupPubkeyHex;
+const nclBackupPkB = optionalXOnlyHexEnv("BACKUP_B_PUBKEY") ?? deskPkHex;
 const ownVaults = await Progress.open(path.join(dataDir, "own-vaults"));
 const positionsPath = path.join(dataDir, "positions.json");
 const quoteByScript = new Map<string, string>();
@@ -814,6 +833,9 @@ async function housekeeping() {
     if (dropped || finished.length) await book.save();
     await syncPositionsFile();
     await settleOwnVaults();
+    if (nclRunner) {
+      await nclRunner.tick().catch((err) => console.error("ncl tick", err instanceof Error ? err.message : err));
+    }
   } finally {
     polling = false;
   }
@@ -856,6 +878,206 @@ async function getLiveVaultCoin(row: QuoteRow, nowS: number): Promise<VaultCoinV
   };
 }
 
+function normalizeCoinExpiry(expiresAt: unknown, batchExpiry?: number): number | undefined {
+  if (expiresAt instanceof Date) return Math.floor(expiresAt.getTime() / 1000);
+  if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
+    return expiresAt > 1e12 ? Math.floor(expiresAt / 1000) : Math.floor(expiresAt);
+  }
+  if (typeof batchExpiry === "number" && Number.isFinite(batchExpiry)) {
+    return batchExpiry > 1e12 ? Math.floor(batchExpiry / 1000) : Math.floor(batchExpiry);
+  }
+  return undefined;
+}
+
+async function listIndexedNclCoins(pkScriptHex: string): Promise<NclIndexedCoin[]> {
+  const page = await indexer.getVtxos({ scripts: [pkScriptHex], spendableOnly: true });
+  const rawCoins = (page.vtxos ?? []).filter((c) => !c.isSpent && !c.spentBy && !c.isUnrolled);
+  if (rawCoins.length === 0) return [];
+  const uniqueTxids = [...new Set(rawCoins.map((c) => c.txid))];
+  const vtxRes = await indexer.getVirtualTxs(uniqueTxids);
+  const prevMap = virtualTxsById(vtxRes.txs ?? []);
+  const out: NclIndexedCoin[] = [];
+  for (const c of rawCoins) {
+    const rawPrev = prevMap.get(c.txid.toLowerCase());
+    if (!rawPrev) continue;
+    const prevTx = Transaction.fromPSBT(base64.decode(rawPrev)).toBytes(true, true);
+    out.push({
+      txid: c.txid,
+      vout: c.vout,
+      value: Number(c.value),
+      outpointKey: `${c.txid}:${c.vout}`,
+      expiresAt: normalizeCoinExpiry(c.expiresAt),
+      prevTx,
+      assets: (c.assets ?? []).map((a) => ({ assetId: a.assetId, amount: BigInt(a.amount) })),
+    });
+  }
+  return out;
+}
+
+const nclRunner = nclCatalog
+  ? new NclDeskRunner({
+      catalog: nclCatalog,
+      lanePool: nclLanePool,
+      serverKey: client.serverKey,
+      emulatorKey: client.emulatorKey!,
+      hrp: netProfile.hrp,
+      deskPkScript: deskScript.pkScript,
+      cosignerPubkeyHex: bytesToHex(await identity.compressedPublicKey()),
+      checkpoint: client.checkpoint,
+      renewalWindowS,
+      listScriptCoins: listIndexedNclCoins,
+      listDeskCoins: () => listIndexedNclCoins(deskScriptHex),
+      toDeskSignedSpend: (coin) => ({
+        coin,
+        tapLeafScript: deskScript.forfeit(),
+        tapTree: deskScript.encode(),
+        expiresAt: coin.expiresAt,
+      }),
+      submitCovenantTx: async (built) => {
+        let arkTx = built.arkTx;
+        let checkpoints = built.checkpoints;
+        if (built.signIndexes.length > 0) {
+          arkTx = await identity.sign(arkTx, built.signIndexes);
+          checkpoints = await Promise.all(
+            checkpoints.map((cp, i) => (built.signIndexes.includes(i) ? identity.sign(cp, [0]) : Promise.resolve(cp))),
+          );
+        }
+        const res = await client.emulator!.submitTx(
+          base64.encode(arkTx.toPSBT()),
+          checkpoints.map((cp) => base64.encode(cp.toPSBT())),
+        );
+        const txid = Transaction.fromPSBT(base64.decode(res.signedArkTx)).id;
+        if (built.signIndexes.length > 0 && res.signedCheckpointTxs?.length) {
+          const ok = await settleEmulatorTx({
+            ark,
+            identity,
+            deskScript,
+            txid,
+            signedArkTx: res.signedArkTx,
+            signedCheckpointTxs: res.signedCheckpointTxs,
+          });
+          if (!ok) throw new Error(`ncl finalize failed for ${txid}`);
+        }
+        return txid;
+      },
+      submitReboardIntent: async (proof) => {
+        await client.emulator!.submitIntent({
+          proof: base64.encode(proof.proofTx.toPSBT()),
+          message: proof.message,
+        });
+      },
+      log: (msg) => console.log(msg),
+    })
+  : null;
+
+const handleNclApi = nclCatalog
+  ? createNclApiHandler({
+      catalog: nclCatalog,
+      mmId: `desk:${pubkey.slice(0, 12)}`,
+      network: netProfile.id,
+      hrp: netProfile.hrp,
+      deskPkHex,
+      deskScriptHex,
+      serverKey: client.serverKey,
+      emulatorKey: client.emulatorKey!,
+      defaultBackupPkA: nclBackupPkA,
+      defaultBackupPkB: nclBackupPkB,
+      usdAssetId: nclUsdAssetId,
+      usdDecimals: nclUsdDecimals,
+      fundingRate,
+      btcFundingRate,
+      financingSpreadBps,
+      extrinsicSpreadBps,
+      closeFinancingSpreadBps: financingSpreadBps,
+      closeExtrinsicSpreadBps: extrinsicSpreadBps,
+      volOverride,
+      minTenorS,
+      maxLoanCents: collateralMaxAdvanceCents > 0 ? BigInt(collateralMaxAdvanceCents) : undefined,
+      minMintSats: collateralMin,
+      maxCollateralSats: collateralMax,
+      seriesExposureCapSats: caps.perStrike,
+      limiter: httpLimiter,
+      isDraining: () => draining,
+      getOracle: () => ({ pubkey: oraclePubkey, keyMismatch: oracleKeyMismatch, spot: oracleSpot }),
+      fetchSpot: async (fresh) => {
+        const tick = await spotCents(Date.now(), fresh ? { fresh: true } : undefined);
+        spot = tick;
+        return tick;
+      },
+      fetchSurface: () => fetchSurface(),
+      fetchForwardCurve: () => fetchForwardCurve(),
+      getDeskBtcFloatSats: async () => balance,
+      getDeskUsdFloatUnits: nclUsdAssetId
+        ? async () => {
+            const coins = await listIndexedNclCoins(deskScriptHex);
+            return coins.reduce(
+              (sum, c) =>
+                sum + (c.assets ?? []).filter((a) => a.assetId === nclUsdAssetId).reduce((s, a) => s + a.amount, 0n),
+              0n,
+            );
+          }
+        : undefined,
+      verifySeriesLive: async (series) => {
+        const audit = await verifyNclSeriesLive({
+          indexer: {
+            getVirtualTx: async (txid) => {
+              const res = await indexer.getVirtualTxs([txid]);
+              const raw = virtualTxsById(res.txs ?? []).get(txid.toLowerCase());
+              return raw ? Transaction.fromPSBT(base64.decode(raw)) : null;
+            },
+            getLiveControlHolders: async (controlAssetId) => {
+              const holders: { txid: string; vout: number; pkScriptHex: string; amount: bigint }[] = [];
+              let pageIdx = 1;
+              for (;;) {
+                const url = `${arkUrl.replace(/\/+$/, "")}/v1/indexer/vtxos?assetIds=${encodeURIComponent(controlAssetId)}&spendableOnly=true&page.size=200&page.index=${pageIdx}`;
+                const httpRes = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+                if (!httpRes.ok) {
+                  throw new Error(`indexer control-asset query failed (${httpRes.status})`);
+                }
+                const body = (await httpRes.json()) as {
+                  vtxos?: { outpoint?: { txid?: string; vout?: number }; script?: string; assets?: { assetId?: string; amount?: string | number }[] }[];
+                  page?: { current?: number; next?: number; total?: number };
+                };
+                for (const v of body.vtxos ?? []) {
+                  for (const a of v.assets ?? []) {
+                    if (a.assetId?.toLowerCase() === controlAssetId.toLowerCase()) {
+                      holders.push({
+                        txid: String(v.outpoint?.txid ?? ""),
+                        vout: Number(v.outpoint?.vout ?? 0),
+                        pkScriptHex: String(v.script ?? "").toLowerCase(),
+                        amount: BigInt(a.amount ?? 0),
+                      });
+                    }
+                  }
+                }
+                const current = Number(body.page?.current ?? pageIdx);
+                const total = Number(body.page?.total ?? pageIdx);
+                if (!(current < total) || pageIdx >= 100) break;
+                pageIdx = Number(body.page?.next ?? pageIdx + 1);
+              }
+              return holders;
+            },
+          },
+          genesisTxid: series.genesisTxid,
+          placeholderBurnTxid: series.placeholderBurnTxid,
+          bindTxids: series.bindTxids,
+          genesisVaultPkScript: hexToBytes(series.genesisVaultPkScriptHex),
+          mintPkScript: hexToBytes(series.mintPkScriptHex),
+        });
+        return { ok: audit.ok, errors: audit.errors };
+      },
+      getSeriesChainStats: async (series) => {
+        const [vaults, lanes] = await Promise.all([
+          listIndexedNclCoins(series.vaultPkScriptHex),
+          listIndexedNclCoins(series.mintPkScriptHex),
+        ]);
+        const vaultSats = vaults.reduce((sum, c) => sum + BigInt(c.value), 0n);
+        const freeLanes = lanes.filter((c) => (c.assets ?? []).some((a) => a.assetId === series.controlAssetId && a.amount === 1n));
+        return { vaultSats, vaultCoinCount: vaults.length, freeLaneCount: freeLanes.length };
+      },
+    })
+  : undefined;
+
 const handleDeskApi = createDeskApiHandler({
   renewalWindowS,
   getInfo: () => {
@@ -895,6 +1117,7 @@ const handleDeskApi = createDeskApiHandler({
       draining,
       oracleStale: oracleKeyMismatch || oracleAgeS === null || oracleAgeS > 90,
       spotCents: spot ? spot.cents.toString() : oracleSpot ? oracleSpot.cents.toString() : null,
+      nclEnabled,
     };
   },
   fetchOraclePrices: async (query) => {
@@ -993,6 +1216,7 @@ const handleDeskApi = createDeskApiHandler({
     const outcome = await closeCoordinator.executeClose(closeDeskCtx(), parsed);
     return { status: outcome.ok ? 200 : outcome.httpStatus, body: outcome.ok ? outcome.settled : outcome.refusal };
   },
+  onNclRequest: handleNclApi,
 });
 
 function deskAuthorized(header: string | undefined): boolean {

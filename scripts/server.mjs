@@ -382,7 +382,11 @@ function startPublicServer() {
         return;
       }
       const ip = clientIp(req);
-      const isRfqPost = req.method === "POST" && url.pathname === "/api/v1/rfq";
+      const isRfqPost =
+        req.method === "POST"
+        && (url.pathname === "/api/v1/rfq"
+          || url.pathname === "/api/v1/ncl/quote"
+          || url.pathname === "/api/v1/ncl/exit/quote");
       const isActionPost = req.method === "POST" && !isRfqPost;
       if (isRfqPost && !allowSlidingIp(apiRfqHits, ip, 60)) {
         sendJson(res, 429, { error: "Too many quote requests. Try again shortly." }, API_CORS_HEADERS);
@@ -464,6 +468,8 @@ async function oracleUp(key) {
     ...networkEnv(),
     ORACLE_KEY: key.oracleKey,
     ORACLE_ADMIN: key.admin,
+    ...(process.env.PEER_ORACLE_URLS?.trim() ? { PEER_ORACLE_URLS: process.env.PEER_ORACLE_URLS.trim() } : {}),
+    ...(process.env.PEER_WAIT_S?.trim() ? { PEER_WAIT_S: process.env.PEER_WAIT_S.trim() } : {}),
     SAMPLE_MS: process.env.SAMPLE_MS?.trim() || "20000",
     DATA_DIR: path.join(home, "oracle"),
     HOST: "127.0.0.1",
@@ -511,6 +517,11 @@ async function deskUp(key, oraclePubkey) {
     "DESK_MIN_TENOR_S",
     "DESK_MAX_TENOR_S",
     "DESK_LOG",
+    "NCL_ENABLED",
+    "NCL_USD_ASSET_ID",
+    "NCL_USD_DECIMALS",
+    "BACKUP_A_PUBKEY",
+    "BACKUP_B_PUBKEY",
   ]) {
     const val = process.env[name]?.trim();
     if (val) deskEnv[name] = val;

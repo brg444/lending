@@ -84,3 +84,97 @@ export async function fetchOracleFixing(
   if (!fixing) return { status: 502, fixing: null, invalidSignature: true, error: "invalid fixing signature" };
   return { status: 200, fixing };
 }
+
+export type NclQuorumFixing = {
+  fixing: OracleFixing;
+  oracleIdx1: 0 | 1 | 2;
+  oracleSig1: Uint8Array;
+  oracleIdx2: 0 | 1 | 2;
+  oracleSig2: Uint8Array;
+};
+
+/**
+ * Select a 2-of-3 ordered quorum pair `(oracleIdx1 < oracleIdx2)` from verified per-oracle
+ * fixings that agree on the exact same canonical `(expiry, cents, time, raw, nonce, intentExpiry, sig)`.
+ *
+ * Returns `null` if fewer than 2 distinct oracles agree on the same DIA print.
+ */
+export function selectNclQuorumFixing(
+  fixingsBySlot: readonly (OracleFixing | null | undefined)[],
+  expectedOraclePksHex: readonly [string, string, string],
+): NclQuorumFixing | null {
+  const normalizedPks = expectedOraclePksHex.map((pk) => pk.trim().toLowerCase());
+  const slots: (OracleFixing | null)[] = [null, null, null];
+  for (let i = 0; i < 3; i++) {
+    const f = fixingsBySlot[i];
+    if (!f) continue;
+    if (f.oraclePkHex !== normalizedPks[i]) continue;
+    slots[i] = f;
+  }
+  const samePrint = (a: OracleFixing, b: OracleFixing): boolean =>
+    a.expiry === b.expiry
+    && a.cents === b.cents
+    && a.time === b.time
+    && a.price === b.price
+    && a.nonce === b.nonce
+    && a.intentExpiry === b.intentExpiry
+    && bytesToHex(a.sig) === bytesToHex(b.sig);
+
+  const pairs: readonly [0 | 1 | 2, 0 | 1 | 2][] = [[0, 1], [0, 2], [1, 2]];
+  for (const [i, j] of pairs) {
+    const a = slots[i];
+    const b = slots[j];
+    if (a && b && samePrint(a, b)) {
+      return {
+        fixing: a,
+        oracleIdx1: i,
+        oracleSig1: a.oracleSig,
+        oracleIdx2: j,
+        oracleSig2: b.oracleSig,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Fetch fixings from up to 3 pinned NCL oracles (`[oraclePk, oracleB, oracleC]`) in parallel
+ * and return the first verified 2-of-3 ordered quorum pair agreeing on the exact same DIA print.
+ */
+export async function fetchNclQuorumFixing(
+  oracleUrls: readonly [string | null | undefined, string | null | undefined, string | null | undefined],
+  expiry: number,
+  expectedOraclePksHex: readonly [string, string, string],
+  signal?: AbortSignal,
+): Promise<{
+  quorum: NclQuorumFixing | null;
+  fixings: [OracleFixing | null, OracleFixing | null, OracleFixing | null];
+  errors: [string | null, string | null, string | null];
+}> {
+  const results = await Promise.all(
+    oracleUrls.map(async (url, idx) => {
+      if (!url?.trim()) return { fixing: null as OracleFixing | null, error: "not configured" as string | null };
+      try {
+        const res = await fetchOracleFixing(url.trim(), expiry, expectedOraclePksHex[idx], signal);
+        return { fixing: res.fixing, error: res.fixing ? null : (res.error ?? `status ${res.status}`) };
+      } catch (err) {
+        return { fixing: null as OracleFixing | null, error: err instanceof Error ? err.message : "fetch failed" };
+      }
+    }),
+  );
+  const fixings: [OracleFixing | null, OracleFixing | null, OracleFixing | null] = [
+    results[0]!.fixing,
+    results[1]!.fixing,
+    results[2]!.fixing,
+  ];
+  const errors: [string | null, string | null, string | null] = [
+    results[0]!.error,
+    results[1]!.error,
+    results[2]!.error,
+  ];
+  return {
+    quorum: selectNclQuorumFixing(fixings, expectedOraclePksHex),
+    fixings,
+    errors,
+  };
+}

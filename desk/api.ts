@@ -61,6 +61,7 @@ export type DeskInfoPayload = {
   draining: boolean;
   oracleStale: boolean;
   spotCents: string | null;
+  nclEnabled?: boolean;
 };
 
 export type DeskApiDeps = {
@@ -76,6 +77,7 @@ export type DeskApiDeps = {
   refundPosition: (row: QuoteRow, nowS: number) => Promise<ApiResponse>;
   onCloseRfq?: (body: unknown, callerKey: string) => Promise<ApiResponse>;
   onCloseExecute?: (closeId: string, body: unknown, callerKey: string) => Promise<ApiResponse>;
+  onNclRequest?: (req: DeskApiRequest) => Promise<ApiResponse | null>;
 };
 
 export type DeskApiRequest = {
@@ -186,6 +188,11 @@ export function createDeskApiHandler(deps: DeskApiDeps) {
 
     if (method === "GET" && pathname === "/v1/info") {
       return { status: 200, body: deps.getInfo() };
+    }
+
+    if (pathname.startsWith("/v1/ncl")) {
+      if (!deps.onNclRequest) return { status: 501, body: { error: "ncl not enabled" } };
+      return deps.onNclRequest(req);
     }
 
     if (method === "GET" && pathname === "/v1/oracle/prices") {

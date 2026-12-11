@@ -1,7 +1,14 @@
 import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
 import { bytesToHex } from "../protocol/hex.ts";
 
-export { fetchOracleFixing, parseOracleFixing, type OracleFixing } from "./option-oracle.ts";
+export {
+  fetchNclQuorumFixing,
+  fetchOracleFixing,
+  parseOracleFixing,
+  selectNclQuorumFixing,
+  type NclQuorumFixing,
+  type OracleFixing,
+} from "./option-oracle.ts";
 
 /**
  * Client helpers for the stateless DIA BTC/USD fixing oracle (`/api/status`, `/api/prices`, `/api/fixing`).

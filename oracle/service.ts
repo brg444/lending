@@ -8,8 +8,10 @@ import { PRICE_MAX } from "../protocol/constants.ts";
 import { centsOf, intentSigned, type DiaIntent } from "../protocol/dia.ts";
 import { btcUsdFixDigest, FIX_DOMAIN, FIX_EXPIRY_LAG, FIX_GRID_S } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes } from "../protocol/hex.ts";
+import { parseOracleFixing } from "../settle/option-oracle.ts";
 import {
   FIXING_GRACE_S,
+  FIXING_HISTORY_S,
   openOracleStore,
   SAMPLE_HISTORY_S,
   type StoredFixing,
@@ -33,6 +35,14 @@ export class HttpError extends Error {
   }
 }
 
+export type PeerOracleSpec =
+  | string
+  | {
+      url: string;
+      /** Optional 32-byte x-only hex pubkey pinning this peer's Schnorr signature. */
+      pubkeyHex?: string;
+    };
+
 export type OracleDeps = {
   dataDir: string;
   port?: number;
@@ -48,8 +58,55 @@ export type OracleDeps = {
   sampleEveryMs?: number;
   /** How often the background finalizer checks for settled close windows. Default 1000ms (0 disables). */
   finalizeEveryMs?: number;
+  /**
+   * Ordered peer oracles consulted before finalizing locally so a 2-of-3 quorum converges on
+   * one canonical DIA print per expiry. Peers are checked in priority order (e.g. primary first).
+   * A peer's fixing is only adopted if its pinned DIA EIP-712 signature and close-window timestamp
+   * verify cryptographically, and anti-equivocation (`PRIMARY KEY (expiry)`) is never violated.
+   */
+  peerOracles?: readonly PeerOracleSpec[];
+  /**
+   * Seconds after `expiry + lagS + FIXING_GRACE_S` to wait for a peer fixing before falling back
+   * to local sample selection (only applies when `peerOracles` is non-empty). Default 15s.
+   */
+  peerWaitS?: number;
+  /** Per-request HTTP timeout when querying peer oracles. Default 4000ms. */
+  peerTimeoutMs?: number;
   now?: () => number;
 };
+
+type NormalizedPeer = {
+  origin: string;
+  pubkeyHex?: string;
+};
+
+function normalizePeers(specs?: readonly PeerOracleSpec[]): NormalizedPeer[] {
+  if (!specs || specs.length === 0) return [];
+  const out: NormalizedPeer[] = [];
+  const seen = new Set<string>();
+  for (const raw of specs) {
+    const urlStr = typeof raw === "string" ? raw.trim() : raw.url.trim();
+    if (!urlStr) continue;
+    let origin: string;
+    let pubkeyHex = typeof raw === "string" ? undefined : raw.pubkeyHex?.trim().toLowerCase();
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`peer oracle URL must be http(s): ${urlStr}`);
+    }
+    if (!pubkeyHex && parsed.hash.length > 1) {
+      pubkeyHex = parsed.hash.slice(1).trim().toLowerCase();
+    }
+    if (pubkeyHex !== undefined && !/^[0-9a-f]{64}$/.test(pubkeyHex)) {
+      throw new Error(`peer oracle pubkey must be 32-byte hex: ${pubkeyHex}`);
+    }
+    origin = parsed.origin;
+    const dedupKey = `${origin}#${pubkeyHex ?? ""}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push({ origin, ...(pubkeyHex ? { pubkeyHex } : {}) });
+  }
+  return out;
+}
 
 function authorized(header: string | undefined, token: string): boolean {
   const presented = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : "";
@@ -130,6 +187,9 @@ export async function createOracle(deps: OracleDeps) {
   if (!Number.isInteger(gridS) || gridS <= 0 || gridS % Number(FIX_GRID_S) !== 0) {
     throw new Error(`gridS must be a positive multiple of ${FIX_GRID_S}`);
   }
+  const peers = normalizePeers(deps.peerOracles);
+  const peerWaitS = peers.length > 0 ? Math.max(0, Math.floor(deps.peerWaitS ?? 15)) : 0;
+  const peerTimeoutMs = Math.max(250, Math.floor(deps.peerTimeoutMs ?? 4_000));
 
   function requireAdmin(req: http.IncomingMessage) {
     if (!deps.adminToken) throw new HttpError(404, "disabled");
@@ -150,6 +210,7 @@ export async function createOracle(deps: OracleDeps) {
       fixingCount: store.fixingCount(),
       samples: store.sampleCount(),
       latest: store.latestSample(),
+      peerCount: peers.length,
     };
   }
 
@@ -160,10 +221,43 @@ export async function createOracle(deps: OracleDeps) {
     return store.hasSampleAfter(closeEnd);
   }
 
+  function isLocalFallbackReady(expiryN: number, current: number): boolean {
+    if (peers.length === 0) return isWindowSettled(expiryN, current);
+    return current >= expiryN + lagS + FIXING_GRACE_S + peerWaitS;
+  }
+
+  function signAndStoreFixing(
+    expiryN: number,
+    sample: { raw: string; time: number; nonce: string; intentExpiry: number; sig: string },
+  ): boolean {
+    if (!deps.oracleKey || !oraclePkHex) return false;
+    if (store.getFixing(expiryN)) return false;
+    const cents = centsOf(BigInt(sample.raw));
+    if (cents <= 0n || cents > PRICE_MAX) return false;
+    const oracleSig = bytesToHex(
+      schnorr.sign(btcUsdFixDigest({ expiry: BigInt(expiryN), cents, time: BigInt(sample.time) }), deps.oracleKey),
+    );
+    const beforeCount = store.fixingCount();
+    store.insertFixing({
+      expiry: expiryN,
+      price: cents.toString(),
+      time: sample.time,
+      raw: sample.raw,
+      nonce: sample.nonce,
+      intentExpiry: sample.intentExpiry,
+      sig: sample.sig,
+      oracleSig,
+    });
+    return store.fixingCount() > beforeCount;
+  }
+
   /**
    * Proactively finalize and persist canonical fixings for every settled close window
    * that has a signed DIA sample in `[expiry, expiry + 60]`. Commits atomically into
    * SQLite WAL (`synchronous = FULL`, `PRIMARY KEY (expiry)`) before any HTTP caller sees it.
+   *
+   * When `peerOracles` are configured, local finalization waits `peerWaitS` past settlement
+   * so `syncPeerFixings()` has priority to co-sign a peer's already-published canonical print.
    */
   function finalizeDue(): number {
     if (!deps.oracleKey || !oraclePkHex) return 0;
@@ -172,28 +266,142 @@ export async function createOracle(deps: OracleDeps) {
     const dueExpiries = store.dueCandidateExpiries(current, lagS, gridS);
     let finalized = 0;
     for (const expiryN of dueExpiries) {
-      if (!isWindowSettled(expiryN, current)) continue;
+      if (!isLocalFallbackReady(expiryN, current)) continue;
       const chosen = store.chooseStrictSample(expiryN, lagS);
       if (!chosen || !chosen.raw || !chosen.sig || !chosen.nonce || typeof chosen.intentExpiry !== "number") {
         continue;
       }
-      const cents = centsOf(BigInt(chosen.raw));
-      const oracleSig = bytesToHex(
-        schnorr.sign(btcUsdFixDigest({ expiry: BigInt(expiryN), cents, time: BigInt(chosen.time) }), deps.oracleKey),
-      );
-      store.insertFixing({
-        expiry: expiryN,
-        price: cents.toString(),
-        time: chosen.time,
+      if (signAndStoreFixing(expiryN, {
         raw: chosen.raw,
+        time: chosen.time,
         nonce: chosen.nonce,
         intentExpiry: chosen.intentExpiry,
         sig: chosen.sig,
-        oracleSig,
-      });
-      finalized += 1;
+      })) {
+        finalized += 1;
+      }
     }
     return finalized;
+  }
+
+  async function fetchPeerJson(url: string): Promise<unknown | null> {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(peerTimeoutMs) });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
+
+  let peerSyncInFlight: Promise<number> | null = null;
+
+  /**
+   * Peer-fixing quorum coordination:
+   *  1. Collects settled local candidate expiries + recently published peer expiries (`/api/status`).
+   *  2. For each unfinalized expiry, queries configured `peerOracles` in priority order.
+   *     If a peer returns a cryptographically valid DIA-signed fixing in `[expiry, expiry + 60]`,
+   *     immediately adopts and co-signs THAT exact print (never equivocating if already finalized).
+   *  3. Falls back to local sample selection only once `current >= expiry + lagS + FIXING_GRACE_S + peerWaitS`.
+   */
+  function syncPeerFixings(extraExpiries: readonly number[] = []): Promise<number> {
+    if (!deps.oracleKey || !oraclePkHex) return Promise.resolve(0);
+    if (peers.length === 0) return Promise.resolve(finalizeDue());
+    if (peerSyncInFlight) return peerSyncInFlight;
+    const run = (async (): Promise<number> => {
+      const current = now();
+      store.prune(current);
+      const minExpiry = current - FIXING_HISTORY_S;
+      const candidates = new Set<number>();
+      for (const exp of extraExpiries) {
+        if (Number.isSafeInteger(exp) && exp > 1800 && exp % gridS === 0 && current >= exp + lagS && exp >= minExpiry) {
+          if (!store.getFixing(exp)) candidates.add(exp);
+        }
+      }
+      for (const exp of store.dueCandidateExpiries(current, lagS, gridS)) {
+        if (isWindowSettled(exp, current) && !store.getFixing(exp)) {
+          candidates.add(exp);
+        }
+      }
+      // Also discover expiries already finalized by peers (recovers from local DIA outage).
+      const statusPages = await Promise.all(peers.map((peer) => fetchPeerJson(`${peer.origin}/api/status`)));
+      for (const body of statusPages) {
+        if (!body || typeof body !== "object") continue;
+        const fixings = (body as { fixings?: unknown }).fixings;
+        if (!Array.isArray(fixings)) continue;
+        for (const item of fixings) {
+          const exp = typeof (item as { expiry?: unknown })?.expiry === "number"
+            ? (item as { expiry: number }).expiry
+            : NaN;
+          if (
+            Number.isSafeInteger(exp)
+            && exp > 1800
+            && exp % gridS === 0
+            && current >= exp + lagS
+            && exp >= minExpiry
+            && !store.getFixing(exp)
+          ) {
+            candidates.add(exp);
+          }
+        }
+      }
+
+      const ordered = [...candidates].sort((a, b) => a - b);
+      let finalized = 0;
+      for (const expiryN of ordered) {
+        if (store.getFixing(expiryN)) continue;
+        let adopted = false;
+        for (const peer of peers) {
+          const raw = await fetchPeerJson(`${peer.origin}/api/fixing?expiry=${expiryN}`);
+          if (!raw) continue;
+          const verified = parseOracleFixing(raw, peer.pubkeyHex);
+          if (!verified) continue;
+          if (verified.expiry !== expiryN) continue;
+          if (verified.cents <= 0n || verified.cents > PRICE_MAX) continue;
+          if (verified.time < expiryN || verified.time > expiryN + lagS) continue;
+          if (verified.oraclePkHex === oraclePkHex) continue;
+          // Store the verified genuine DIA sample locally too, then co-sign exact (cents, time).
+          store.insertSample({
+            price: verified.cents.toString(),
+            time: verified.time,
+            raw: verified.price.toString(),
+            nonce: verified.nonce.toString(),
+            intentExpiry: verified.intentExpiry,
+            sig: bytesToHex(verified.sig),
+          });
+          if (signAndStoreFixing(expiryN, {
+            raw: verified.price.toString(),
+            time: verified.time,
+            nonce: verified.nonce.toString(),
+            intentExpiry: verified.intentExpiry,
+            sig: bytesToHex(verified.sig),
+          })) {
+            finalized += 1;
+          }
+          adopted = true;
+          break;
+        }
+        if (!adopted && isLocalFallbackReady(expiryN, current)) {
+          const chosen = store.chooseStrictSample(expiryN, lagS);
+          if (chosen && chosen.raw && chosen.sig && chosen.nonce && typeof chosen.intentExpiry === "number") {
+            if (signAndStoreFixing(expiryN, {
+              raw: chosen.raw,
+              time: chosen.time,
+              nonce: chosen.nonce,
+              intentExpiry: chosen.intentExpiry,
+              sig: chosen.sig,
+            })) {
+              finalized += 1;
+            }
+          }
+        }
+      }
+      return finalized;
+    })().finally(() => {
+      peerSyncInFlight = null;
+    });
+    peerSyncInFlight = run;
+    return run;
   }
 
   async function recordIntent(intent: DiaIntent) {
@@ -219,7 +427,13 @@ export async function createOracle(deps: OracleDeps) {
       sig: bytesToHex(intent.sig),
     });
     store.prune(current);
-    finalizeDue();
+    if (peers.length > 0) {
+      track(syncPeerFixings().catch((err) => {
+        console.error("oracle peer sync", err instanceof Error ? err.message : "sync failed");
+      }));
+    } else {
+      finalizeDue();
+    }
     if (!inserted) {
       return { ok: true, time: intent.time, price: cents.toString(), duplicate: true };
     }
@@ -293,7 +507,9 @@ export async function createOracle(deps: OracleDeps) {
     throw new HttpError(404, "no sample");
   }
 
-  finalizeDue();
+  if (peers.length === 0) {
+    finalizeDue();
+  }
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     let parsed: URL;
@@ -354,10 +570,16 @@ export async function createOracle(deps: OracleDeps) {
   const finalizeMs = deps.finalizeEveryMs ?? 1_000;
   const finalizeTimer = finalizeMs > 0
     ? setInterval(() => {
-        try {
-          finalizeDue();
-        } catch (err) {
-          console.error("oracle finalize", err instanceof Error ? err.message : "finalize failed");
+        if (peers.length > 0) {
+          track(syncPeerFixings().catch((err) => {
+            console.error("oracle peer sync", err instanceof Error ? err.message : "sync failed");
+          }));
+        } else {
+          try {
+            finalizeDue();
+          } catch (err) {
+            console.error("oracle finalize", err instanceof Error ? err.message : "finalize failed");
+          }
         }
       }, finalizeMs)
     : undefined;
@@ -366,6 +588,7 @@ export async function createOracle(deps: OracleDeps) {
     port,
     url: `http://127.0.0.1:${port}`,
     finalizeDue,
+    syncPeerFixings,
     ingestIntent: (intent: DiaIntent) => {
       const job = recordIntent(intent);
       track(job);

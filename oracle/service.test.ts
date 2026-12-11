@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import http from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +12,7 @@ import { hex } from "@scure/base";
 import { centsOf, intentSigned, SCALE, type DiaIntent } from "../protocol/dia.ts";
 import { btcUsdFixDigest } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes } from "../protocol/hex.ts";
-import { parseOracleFixing } from "../settle/oracle.ts";
+import { fetchNclQuorumFixing, parseOracleFixing, selectNclQuorumFixing } from "../settle/oracle.ts";
 import { createOracle } from "./service.ts";
 import {
   chooseSample,
@@ -328,5 +329,195 @@ test("windowSettled, pruneFixings, and parseOracleFixing verify signatures clean
   assert.equal(valid.cents, 5_872_826n);
   assert.equal(parseOracleFixing(inWindow, "00".repeat(32)), null);
   assert.equal(parseOracleFixing({ ...inWindow, oracleSig: "aa".repeat(64) }, oraclePkHex), null);
+});
+
+test("peer-fixing quorum: backup oracles adopt primary's valid DIA-signed fixing even with conflicting or missing local prints", async () => {
+  const dirA = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-peer-a-"));
+  const dirB = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-peer-b-"));
+  const dirC = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-peer-c-"));
+  const keyA = secret(21);
+  const keyB = secret(22);
+  const keyC = secret(23);
+  const pkA = bytesToHex(schnorr.getPublicKey(keyA));
+  const pkB = bytesToHex(schnorr.getPublicKey(keyB));
+  const pkC = bytesToHex(schnorr.getPublicKey(keyC));
+  const expiry = 1_795_593_000;
+  let clock = RECORDED_LATER.time;
+
+  // Seed Oracle B with a DIFFERENT local print in [expiry, expiry+60] (different time & price).
+  const seedB = await openOracleStore(dirB);
+  seedB.insertSample(storedSample("5999999", expiry + 45));
+  seedB.close();
+  // Oracle C has ZERO local samples in [expiry, expiry+60] (simulates a temporary DIA WS outage).
+
+  const oracleA = await createOracle({
+    dataDir: dirA,
+    oracleKey: keyA,
+    finalizeEveryMs: 0,
+    now: () => clock,
+  });
+  const oracleB = await createOracle({
+    dataDir: dirB,
+    oracleKey: keyB,
+    finalizeEveryMs: 0,
+    peerOracles: [{ url: oracleA.url, pubkeyHex: pkA }],
+    peerWaitS: 20,
+    now: () => clock,
+  });
+  const oracleC = await createOracle({
+    dataDir: dirC,
+    oracleKey: keyC,
+    finalizeEveryMs: 0,
+    peerOracles: [`${oracleA.url}#${pkA}`, `${oracleB.url}#${pkB}`],
+    peerWaitS: 20,
+    now: () => clock,
+  });
+
+  try {
+    // Primary A ingests real DIA print RECORDED + post-window print and finalizes immediately.
+    await oracleA.ingestIntent(RECORDED);
+    await oracleA.ingestIntent(RECORDED_LATER);
+    const fixA = await call(oracleA.url, `/api/fixing?expiry=${expiry}`);
+    assert.equal(fixA.status, 200);
+    assert.equal(fixA.json.price, centsOf(RECORDED.price).toString());
+
+    // B consults A before local fallback -> adopts A's exact DIA print instead of local 5999999.
+    assert.equal(await oracleB.syncPeerFixings(), 1);
+    const fixB = await call(oracleB.url, `/api/fixing?expiry=${expiry}`);
+    assert.equal(fixB.status, 200);
+    assert.equal(fixB.json.price, fixA.json.price);
+    assert.equal(fixB.json.time, fixA.json.time);
+    assert.equal(fixB.json.raw, fixA.json.raw);
+    assert.equal(fixB.json.sig, fixA.json.sig);
+    assert.notEqual(fixB.json.oracleSig, fixA.json.oracleSig);
+
+    // C had NO local prints -> discovers expiry from A/B /api/status and adopts exact same DIA print!
+    assert.equal(await oracleC.syncPeerFixings(), 1);
+    const fixC = await call(oracleC.url, `/api/fixing?expiry=${expiry}`);
+    assert.equal(fixC.status, 200);
+    assert.equal(fixC.json.price, fixA.json.price);
+    assert.equal(fixC.json.time, fixA.json.time);
+
+    // 2-of-3 quorum helper resolves all pairs cleanly and verifies signatures.
+    const quorumRes = await fetchNclQuorumFixing(
+      [oracleA.url, oracleB.url, oracleC.url],
+      expiry,
+      [pkA, pkB, pkC],
+    );
+    assert.ok(quorumRes.quorum);
+    assert.equal(quorumRes.quorum.oracleIdx1, 0);
+    assert.equal(quorumRes.quorum.oracleIdx2, 1);
+    assert.equal(quorumRes.quorum.fixing.cents, centsOf(RECORDED.price));
+
+    // If A is offline, (B, C) still forms a valid 2-of-3 quorum!
+    const bcQuorum = selectNclQuorumFixing([null, quorumRes.fixings[1], quorumRes.fixings[2]], [pkA, pkB, pkC]);
+    assert.ok(bcQuorum);
+    assert.equal(bcQuorum.oracleIdx1, 1);
+    assert.equal(bcQuorum.oracleIdx2, 2);
+  } finally {
+    await oracleA.close();
+    await oracleB.close();
+    await oracleC.close();
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+    await rm(dirC, { recursive: true, force: true });
+  }
+});
+
+test("peer-fixing quorum rejects forged DIA signatures, enforces anti-equivocation, and falls back after peerWaitS", async () => {
+  const dirB = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-peer-bad-"));
+  const dirC = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-peer-fallback-"));
+  const keyEvil = secret(31);
+  const keyB = secret(32);
+  const keyC = secret(33);
+  const pkEvil = bytesToHex(schnorr.getPublicKey(keyEvil));
+  const pkB = bytesToHex(schnorr.getPublicKey(keyB));
+  const pkC = bytesToHex(schnorr.getPublicKey(keyC));
+  const expiry = 1_795_593_000;
+
+  // Malicious peer serves a forged DIA signature (valid Schnorr oracleSig, invalid DIA EIP-712 sig).
+  const forgedPrice = 99_999_900n;
+  const forgedDigest = btcUsdFixDigest({ expiry: BigInt(expiry), cents: forgedPrice, time: BigInt(expiry + 10) });
+  const evilServer = http.createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://evil");
+    if (u.pathname === "/api/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ fixings: [{ expiry, price: forgedPrice.toString(), time: expiry + 10 }] }));
+      return;
+    }
+    if (u.pathname === "/api/fixing") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        expiry,
+        price: forgedPrice.toString(),
+        time: expiry + 10,
+        raw: (forgedPrice * SCALE).toString(),
+        nonce: "1",
+        intentExpiry: expiry + 3600,
+        sig: "ab".repeat(64), // forged DIA sig!
+        oracleSig: bytesToHex(schnorr.sign(forgedDigest, keyEvil)),
+        oraclePk: pkEvil,
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => evilServer.listen(0, "127.0.0.1", () => resolve()));
+  const evilPort = (evilServer.address() as { port: number }).port;
+  const evilUrl = `http://127.0.0.1:${evilPort}`;
+
+  let clock = expiry + 60 + FIXING_GRACE_S + 5; // inside peerWaitS (20s)
+  const oracleB = await createOracle({
+    dataDir: dirB,
+    oracleKey: keyB,
+    finalizeEveryMs: 0,
+    peerOracles: [{ url: evilUrl, pubkeyHex: pkEvil }],
+    peerWaitS: 20,
+    now: () => clock,
+  });
+  const oracleC = await createOracle({
+    dataDir: dirC,
+    oracleKey: keyC,
+    finalizeEveryMs: 0,
+    peerOracles: [{ url: evilUrl, pubkeyHex: pkEvil }, { url: oracleB.url, pubkeyHex: pkB }],
+    peerWaitS: 20,
+    now: () => clock,
+  });
+
+  try {
+    await oracleB.ingestIntent(RECORDED);
+    // Forged peer fixing is rejected; since clock < expiry + 60 + grace + peerWaitS, B waits.
+    assert.equal(await oracleB.syncPeerFixings(), 0);
+    assert.equal((await call(oracleB.url, `/api/fixing?expiry=${expiry}`)).status, 425);
+
+    // Advance past peerWaitS -> B falls back to its genuine local DIA sample RECORDED!
+    clock = expiry + 60 + FIXING_GRACE_S + 20;
+    assert.equal(await oracleB.syncPeerFixings(), 1);
+    const fixB = await call(oracleB.url, `/api/fixing?expiry=${expiry}`);
+    assert.equal(fixB.status, 200);
+    assert.equal(fixB.json.price, centsOf(RECORDED.price).toString());
+
+    // C ignores forged peer #1 and adopts honest peer #2 (B), forming a valid (B, C) quorum!
+    assert.equal(await oracleC.syncPeerFixings(), 1);
+    const quorum = await fetchNclQuorumFixing(
+      [evilUrl, oracleB.url, oracleC.url],
+      expiry,
+      [pkEvil, pkB, pkC],
+    );
+    assert.ok(quorum.quorum);
+    assert.equal(quorum.quorum.oracleIdx1, 1);
+    assert.equal(quorum.quorum.oracleIdx2, 2);
+    assert.equal(quorum.quorum.fixing.cents, centsOf(RECORDED.price));
+
+    // Anti-equivocation: syncing again never alters B's committed fixing.
+    assert.equal(await oracleB.syncPeerFixings([expiry]), 0);
+    assert.deepEqual((await call(oracleB.url, `/api/fixing?expiry=${expiry}`)).json, fixB.json);
+  } finally {
+    await oracleB.close();
+    await oracleC.close();
+    await new Promise<void>((resolve) => evilServer.close(() => resolve()));
+    await rm(dirB, { recursive: true, force: true });
+    await rm(dirC, { recursive: true, force: true });
+  }
 });
 
