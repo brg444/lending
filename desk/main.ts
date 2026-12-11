@@ -1009,6 +1009,7 @@ const handleNclApi = nclCatalog
       minMintSats: collateralMin,
       maxCollateralSats: collateralMax,
       seriesExposureCapSats: caps.perStrike,
+      exitDelayS: netProfile.exit,
       limiter: httpLimiter,
       isDraining: () => draining,
       getOracle: () => ({ pubkey: oraclePubkey, keyMismatch: oracleKeyMismatch, spot: oracleSpot }),
