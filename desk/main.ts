@@ -41,7 +41,8 @@ import {
   payoutVtxo,
   type Terms,
 } from "../protocol/contracts.ts";
-import { fetchForwardCurve, fetchSurface, forwardCentsForExpiry, surfaceStatus } from "../protocol/deribit.ts";
+import { createAlertWebhook } from "../protocol/alerts.ts";
+import { fetchForwardCurve, fetchSurface, forwardCentsForExpiry, forwardStatus, surfaceStatus } from "../protocol/deribit.ts";
 import { Executor, reboardVaultDelegation, reboardVaultTemplateFor, reboardVaultTemplateName } from "../protocol/executor.ts";
 import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
@@ -75,6 +76,11 @@ import { maintainDeskCoins } from "./maintain.ts";
 import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
 import {
   createNclApiHandler,
+  type NclAdminAlert,
+  type NclAdminOracleHealth,
+  type NclAdminSeriesUpkeep,
+  type NclAdminStatusInput,
+  type NclAdminUpkeepCoin,
   type NclExpiryMaturityReport,
   type NclExpiryOracleSlotReport,
   type NclSeriesInventory,
@@ -156,6 +162,7 @@ const oracleUrl = serviceOrigin(required("ORACLE_URL"));
 const deskAdmin = process.env.DESK_ADMIN?.trim() || "";
 const deskAdminRead = process.env.DESK_ADMIN_READ?.trim() || "";
 const keeperToken = process.env.KEEPER_TOKEN?.trim() || "";
+const alertWebhook = createAlertWebhook({ url: process.env.ALERT_WEBHOOK_URL });
 if (deskAdminRead) {
   if (deskAdminRead.length < 16) throw new Error("DESK_ADMIN_READ must be at least 16 characters");
   if (deskAdmin && deskAdminRead === deskAdmin) throw new Error("DESK_ADMIN_READ must differ from DESK_ADMIN");
@@ -343,14 +350,107 @@ const deskCoins = new Map<string, { txid: string; vout: number; value: number; e
 const shortLogged = new Set<string>();
 const queued = new Set<string>();
 let balance = 0n;
-let spot: { cents: bigint; sources: string[] } | null = null;
+let spot: { cents: bigint; sources: string[]; at: number } | null = null;
 let oraclePubkey: string | null = envOraclePubkey;
 let oracleKeyMismatch = false;
 let oracleSpot: OracleLatest | null = null;
 let oracleStatusAt = 0;
+let oracleHealthAt = 0;
+let oracleHealthSlots: NclAdminOracleHealth[] = [];
 let filling = false;
 let polling = false;
 let hour = emptyHour();
+
+async function refreshAllOraclesHealth(force = false) {
+  const nowMs = Date.now();
+  if (!force && oracleHealthSlots.length > 0 && nowMs - oracleHealthAt < 30_000) return;
+  oracleHealthAt = nowMs;
+  const nowS = Math.floor(nowMs / 1000);
+  const expectedPks: [string, string, string] = [
+    oraclePubkey ?? envOraclePubkey ?? "",
+    oracleBPubkeyHex ?? "",
+    oracleCPubkeyHex ?? "",
+  ];
+  const urls: [string | null, string | null, string | null] = [
+    oracleUrl,
+    backupOracleUrls[0] ?? null,
+    backupOracleUrls[1] ?? null,
+  ];
+  oracleHealthSlots = await Promise.all(
+    ([0, 1, 2] as const).map(async (slot): Promise<NclAdminOracleHealth> => {
+      const expectedPk = expectedPks[slot];
+      const u = urls[slot];
+      if (!u) {
+        return {
+          slot,
+          pubkey: expectedPk,
+          url: null,
+          reachable: false,
+          keyMismatch: false,
+          latestCents: null,
+          latestAgeS: null,
+          equivocationAlerts: [],
+          checkedAt: nowS,
+          error: "not configured",
+        };
+      }
+      try {
+        const body = (await fetchOracleStatus(u, AbortSignal.timeout(5_000))) as {
+          equivocationAlerts?: Array<{ expiry?: number; detectedAt?: number; peers?: unknown[] }>;
+        };
+        const keyInfo = parseOracleKey(body);
+        const latest = parseOracleLatest(body);
+        const keyMismatch = Boolean(expectedPk && keyInfo && keyInfo.oraclePkHex !== expectedPk);
+        const eqAlerts = Array.isArray(body?.equivocationAlerts)
+          ? body.equivocationAlerts
+              .filter((a) => typeof a?.expiry === "number")
+              .map((a) => ({
+                expiry: Number(a.expiry),
+                detectedAt: Number(a.detectedAt ?? nowS),
+                peers: Array.isArray(a.peers) ? a.peers : [],
+              }))
+          : [];
+        for (const eq of eqAlerts) {
+          void alertWebhook.send({
+            id: `oracle_equivocation:${slot}:${eq.expiry}`,
+            severity: "critical",
+            kind: "oracle_equivocation",
+            source: `oracle-${slot}`,
+            network: netProfile.id,
+            message: `Oracle slot ${slot} detected peer equivocation on expiry ${eq.expiry}`,
+            occurredAt: eq.detectedAt,
+            details: { slot, url: u, expiry: eq.expiry, peers: eq.peers },
+          });
+        }
+        return {
+          slot,
+          pubkey: keyInfo?.oraclePkHex ?? expectedPk,
+          url: u,
+          reachable: true,
+          keyMismatch,
+          latestCents: latest ? latest.cents.toString() : null,
+          latestAgeS: latest ? Math.max(0, nowS - latest.time) : null,
+          equivocationAlerts: eqAlerts,
+          checkedAt: nowS,
+          error: null,
+        };
+      } catch (err) {
+        return {
+          slot,
+          pubkey: expectedPk,
+          url: u,
+          reachable: false,
+          keyMismatch: false,
+          latestCents: null,
+          latestAgeS: null,
+          equivocationAlerts: [],
+          checkedAt: nowS,
+          error: err instanceof Error ? err.message : "unreachable",
+        };
+      }
+    }),
+  );
+}
 
 async function refreshOracleStatus(force = false) {
   if (!force && oraclePubkey && Date.now() - oracleStatusAt < 10_000) return;
@@ -833,6 +933,7 @@ async function housekeeping() {
   polling = true;
   try {
     await refreshOracleStatus(!oraclePubkey);
+    void refreshAllOraclesHealth();
     if (!filling) await refreshFloat();
     try {
       spot = await spotCents();
@@ -1126,6 +1227,18 @@ const nclRunner = nclCatalog
       cosignerPubkeyHex: bytesToHex(await identity.compressedPublicKey()),
       checkpoint: client.checkpoint,
       renewalWindowS: nclRenewalWindowS,
+      onUrgentExpiryAlert: (alert) => {
+        void alertWebhook.send({
+          id: `urgent_expiry:${alert.kind}:${alert.outpointKey}`,
+          severity: "critical",
+          kind: "urgent_expiry",
+          source: "desk",
+          network: netProfile.id,
+          message: `Urgent ${alert.kind} expiry on ${alert.symbol} (${alert.outpointKey}): ${alert.secondsRemaining}s remaining`,
+          occurredAt: Math.floor(Date.now() / 1000),
+          details: alert as unknown as Record<string, unknown>,
+        });
+      },
       listScriptCoins: listIndexedNclCoins,
       listDeskCoins: () => listIndexedNclCoins(deskScriptHex),
       toDeskSignedSpend: (coin) => ({
@@ -1246,6 +1359,162 @@ const handleNclApi = nclCatalog
       inspectExpiryMaturity: (expiry, expectedOracles) => inspectNclExpiryMaturity(expiry, expectedOracles),
       getLongHolderSummary: (series) => queryLongHolderSummary(series),
       triggerSeriesShortRedeem: nclRunner ? (series) => nclRunner.redeemSeriesShorts(series) : undefined,
+      getAdminStatusSnapshot: async (nowS): Promise<NclAdminStatusInput> => {
+        await refreshAllOraclesHealth();
+        const nowMs = Date.now();
+        const surf = surfaceStatus();
+        const fwd = forwardStatus();
+        const allSeries = nclCatalog.listSeries();
+        const scriptsToQuery = [
+          deskScriptHex,
+          ...allSeries.map((s) => s.vaultPkScriptHex),
+          ...allSeries.map((s) => s.mintPkScriptHex),
+        ];
+        const allVtxos = await listIndexedVtxosMeta(scriptsToQuery).catch(() => [] as IndexedVtxoMeta[]);
+        const byScript = new Map<string, IndexedVtxoMeta[]>();
+        for (const v of allVtxos) {
+          const list = byScript.get(v.script);
+          if (list) list.push(v);
+          else byScript.set(v.script, [v]);
+        }
+
+        let minCoinExpiry: number | null = null;
+        let maxCoinExpiry: number | null = null;
+        for (const c of deskCoins.values()) {
+          if (!(c.expiresAt instanceof Date)) continue;
+          const expS = Math.floor(c.expiresAt.getTime() / 1000);
+          if (minCoinExpiry === null || expS < minCoinExpiry) minCoinExpiry = expS;
+          if (maxCoinExpiry === null || expS > maxCoinExpiry) maxCoinExpiry = expS;
+        }
+
+        const deskMetaCoins = byScript.get(deskScriptHex.toLowerCase()) ?? [];
+        let usdUnits = 0n;
+        let usdCoinCount = 0;
+        if (nclUsdAssetId) {
+          const targetUsd = nclUsdAssetId.toLowerCase();
+          for (const c of deskMetaCoins) {
+            const amt = c.assets.filter((a) => a.assetId === targetUsd).reduce((s, a) => s + a.amount, 0n);
+            if (amt > 0n) {
+              usdUnits += amt;
+              usdCoinCount += 1;
+            }
+          }
+        }
+
+        const telemetry = nclRunner?.getUpkeepTelemetry(nowMs);
+        const renWin = telemetry?.renewalWindowS ?? nclRenewalWindowS;
+        const urgWin = telemetry?.urgentExpiryAlertS ?? 6 * 3_600;
+        const leased = telemetry?.leasedLaneOutpoints ?? new Set<string>();
+        const toUpkeepCoin = (v: IndexedVtxoMeta): NclAdminUpkeepCoin => {
+          const rem = v.expiresAt != null ? v.expiresAt - nowS : null;
+          const inWindow = rem !== null && rem <= renWin;
+          const urgent = rem !== null && rem <= urgWin;
+          const t = telemetry?.coinTelemetry.get(v.outpointKey);
+          let renewalStatus: NclAdminUpkeepCoin["renewalStatus"] = "healthy";
+          if (urgent) renewalStatus = "urgent";
+          else if (t && t.failureCount > 0) renewalStatus = "retrying";
+          else if (t && t.lastRenewalAt !== null && nowS - t.lastRenewalAt < 300) renewalStatus = "cooldown";
+          else if (inWindow) renewalStatus = "due";
+          return {
+            outpoint: v.outpointKey,
+            valueSats: v.value.toString(),
+            createdAt: v.createdAt ?? null,
+            expiresAt: v.expiresAt ?? null,
+            secondsRemaining: rem,
+            inRenewalWindow: inWindow,
+            urgent,
+            lastRenewalAt: t?.lastRenewalAt ?? v.createdAt ?? null,
+            renewalStatus,
+            failureCount: t?.failureCount ?? 0,
+            lastError: t?.lastError ?? null,
+            nextRetryAt: t?.nextRetryAt ?? null,
+          };
+        };
+
+        const upkeep: NclAdminSeriesUpkeep[] = allSeries.map((s) => {
+          const vaultCoins = (byScript.get(s.vaultPkScriptHex.toLowerCase()) ?? [])
+            .filter((v) => v.assets.length === 0)
+            .map(toUpkeepCoin);
+          const laneMeta = (byScript.get(s.mintPkScriptHex.toLowerCase()) ?? []).filter((v) =>
+            v.assets.some((a) => a.assetId === s.controlAssetId.toLowerCase() && a.amount === 1n),
+          );
+          const leasedCount = laneMeta.filter((v) => leased.has(v.outpointKey)).length;
+          return {
+            seriesId: s.seriesId,
+            symbol: s.symbol,
+            expiry: Number(s.expiry),
+            active: s.active,
+            acceptingOpens: s.acceptingOpens,
+            lanes: {
+              total: laneMeta.length,
+              free: Math.max(0, laneMeta.length - leasedCount),
+              leased: leasedCount,
+              fundedWaiting: telemetry?.fundedWaitingBySeries.get(s.seriesId) ?? 0,
+            },
+            vaultCoins,
+            laneCoins: laneMeta.map(toUpkeepCoin),
+          };
+        });
+
+        const alerts: NclAdminAlert[] = [];
+        for (const [key, item] of telemetry?.activeUrgentAlerts ?? []) {
+          alerts.push({
+            id: `urgent_expiry:${key}`,
+            severity: "critical",
+            kind: "urgent_expiry",
+            seriesId: item.alert.seriesId,
+            message: `${item.alert.symbol} ${item.alert.kind} ${item.alert.outpointKey} expires in ${item.alert.secondsRemaining}s`,
+            firstSeenAt: item.firstSeenAt,
+            lastSeenAt: item.lastSeenAt,
+            details: item.alert as unknown as Record<string, unknown>,
+          });
+        }
+        for (const o of oracleHealthSlots) {
+          for (const eq of o.equivocationAlerts) {
+            alerts.push({
+              id: `oracle_equivocation:${o.slot}:${eq.expiry}`,
+              severity: "critical",
+              kind: "oracle_equivocation",
+              seriesId: null,
+              message: `Oracle slot ${o.slot} detected equivocation for expiry ${eq.expiry}`,
+              firstSeenAt: eq.detectedAt,
+              lastSeenAt: o.checkedAt,
+              details: { slot: o.slot, expiry: eq.expiry, peers: eq.peers },
+            });
+          }
+        }
+
+        return {
+          commit: revision(),
+          spotExchangeCents: spot ? spot.cents : null,
+          spotExchangeAgeS: spot ? Math.max(0, Math.floor((nowMs - spot.at) / 1000)) : null,
+          spotExchangeSources: spot ? spot.sources : [],
+          spotDiaCents: oracleSpot ? oracleSpot.cents : null,
+          spotDiaAgeS: oracleSpot ? Math.max(0, nowS - oracleSpot.time) : null,
+          deribit: {
+            source: volOverride != null ? "override" : "deribit",
+            volOverride,
+            surfacePoints: surf.points,
+            surfaceAgeS: surf.at != null ? Math.max(0, Math.floor((nowMs - surf.at) / 1000)) : null,
+            surfaceError: surf.error,
+            forwardPoints: fwd.points,
+            forwardAgeS: fwd.at != null ? Math.max(0, Math.floor((nowMs - fwd.at) / 1000)) : null,
+          },
+          oracles: oracleHealthSlots,
+          btcFloat: {
+            pureSats: balance,
+            coinCount: deskCoins.size,
+            minCoinExpiry,
+            maxCoinExpiry,
+          },
+          usdFloat: {
+            totalUnits: usdUnits,
+            coinCount: usdCoinCount,
+          },
+          upkeep,
+          alerts,
+        };
+      },
       verifySeriesLive: async (series) => {
         const audit = await verifyNclSeriesLive({
           indexer: {

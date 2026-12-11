@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,6 +12,7 @@ import {
 } from "@arkade-os/sdk";
 import { secp256k1, schnorr } from "@noble/curves/secp256k1.js";
 
+import { createAlertWebhook } from "../protocol/alerts.ts";
 import { EXIT } from "../protocol/constants.ts";
 import { btcUsdFixDigest } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes } from "../protocol/hex.ts";
@@ -1803,6 +1805,286 @@ test("NCL maturity runner: auto-merges fragmented vault, redeems Short via 2-of-
     assert.equal(viewBelow.borrower_redemption_status, "expired_worthless");
   } finally {
     catalog.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("NCL admin status, runner renewal failure telemetry, keeper heartbeat, and deduplicated alert webhook", async () => {
+  // 1. Alert webhook validation + loopback delivery + per-ID cooldown deduplication
+  assert.throws(() => createAlertWebhook({ url: "http://hooks.example.com/alert" }), /https/);
+  const receivedAlerts: Array<{ text?: string; alert?: { id?: string } }> = [];
+  const webhookSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      receivedAlerts.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as { text?: string; alert?: { id?: string } });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise<void>((resolve) => webhookSrv.listen(0, "127.0.0.1", () => resolve()));
+  const webhookAddr = webhookSrv.address();
+  const webhookPort = typeof webhookAddr === "object" && webhookAddr ? webhookAddr.port : 0;
+
+  const dir = await mkdtemp(path.join(tmpdir(), "ncl-status-alerts-"));
+  const catalog = await openNclCatalog(dir);
+  try {
+    let nowSec = 1_800_000_000;
+    const webhook = createAlertWebhook({
+      url: `http://127.0.0.1:${webhookPort}/hook`,
+      cooldownS: 300,
+      now: () => nowSec,
+    });
+    assert.equal(webhook.enabled, true);
+    const sampleAlert = {
+      id: "urgent_expiry:vault:aa:0",
+      severity: "critical" as const,
+      kind: "urgent_expiry",
+      source: "desk",
+      network: "mutinynet",
+      message: "Urgent vault expiry",
+      occurredAt: nowSec,
+    };
+    assert.equal(await webhook.send(sampleAlert), true);
+    // Second send within 300s cooldown is suppressed
+    assert.equal(await webhook.send(sampleAlert), false);
+    assert.equal(receivedAlerts.length, 1);
+    assert.equal(receivedAlerts[0]!.alert?.id, sampleAlert.id);
+    // Once cooldown elapses, resend succeeds
+    nowSec += 300;
+    assert.equal(await webhook.send(sampleAlert), true);
+    assert.equal(receivedAlerts.length, 2);
+
+    // 2. Register a series, simulate a failed vault renewal in runner, and inspect telemetry via GET /v1/ncl/admin/status
+    const expiry = BigInt(nowSec + 90 * 86_400);
+    const usdAssetId = "2c8d2405312a3acaefcbd5d9a996cdb0baaeb6b8f9d4b7a3545dcefb7ced94200000";
+    const genVault = bindNclGenesisVault({
+      publisherPk: PUBLISHER_PK,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+    });
+    let draining = false;
+    let oracleAgeOffset = 10;
+    let seriesId = "";
+    const badVaultKey = `${"f9".repeat(32)}:0`;
+    let runner!: NclDeskRunner;
+
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "mm-status",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      usdAssetId,
+      usdDecimals: 2,
+      fundingRate: 0.02,
+      financingSpreadBps: 25,
+      extrinsicSpreadBps: 150,
+      volOverride: 0.55,
+      minTenorS: 300,
+      limiter: new RfqLimiter({ maxPerClient: 100, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => draining,
+      getOracle: () => ({
+        pubkey: bytesToHex(ORACLE_A),
+        keyMismatch: false,
+        spot: { cents: 5_000_000n, time: nowSec - oracleAgeOffset },
+      }),
+      fetchSpot: async () => ({ cents: 5_000_000n, sources: ["Coinbase", "Kraken"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => 5_000_000n,
+      getDeskUsdFloatUnits: async () => 250_000n,
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+      getAdminStatusSnapshot: async (tNow) => {
+        const tel = runner.getUpkeepTelemetry(tNow * 1000);
+        const ct = tel.coinTelemetry.get(badVaultKey);
+        return {
+          commit: "testsha",
+          spotExchangeCents: 5_000_000n,
+          spotExchangeAgeS: 4,
+          spotExchangeSources: ["Coinbase", "Kraken"],
+          spotDiaCents: 5_005_000n,
+          spotDiaAgeS: oracleAgeOffset,
+          deribit: {
+            source: "override",
+            volOverride: 0.55,
+            surfacePoints: 0,
+            surfaceAgeS: null,
+            surfaceError: null,
+            forwardPoints: 0,
+            forwardAgeS: null,
+          },
+          oracles: [
+            {
+              slot: 0,
+              pubkey: bytesToHex(ORACLE_A),
+              url: "http://127.0.0.1:8789",
+              reachable: true,
+              keyMismatch: false,
+              latestCents: "5005000",
+              latestAgeS: oracleAgeOffset,
+              equivocationAlerts: [],
+              checkedAt: tNow,
+              error: null,
+            },
+          ],
+          btcFloat: {
+            pureSats: 5_000_000n,
+            coinCount: 3,
+            minCoinExpiry: tNow + 86_400,
+            maxCoinExpiry: tNow + 500_000,
+          },
+          usdFloat: {
+            totalUnits: 250_000n,
+            coinCount: 1,
+          },
+          upkeep: seriesId
+            ? [
+                {
+                  seriesId,
+                  symbol: catalog.getSeries(seriesId)!.symbol,
+                  expiry: Number(expiry),
+                  active: true,
+                  acceptingOpens: true,
+                  lanes: { total: 1, free: 1, leased: 0, fundedWaiting: tel.fundedWaitingBySeries.get(seriesId) ?? 0 },
+                  vaultCoins: [
+                    {
+                      outpoint: badVaultKey,
+                      valueSats: "100000",
+                      createdAt: tNow - 1_000,
+                      expiresAt: tNow + 3_600,
+                      secondsRemaining: 3_600,
+                      inRenewalWindow: true,
+                      urgent: true,
+                      lastRenewalAt: ct?.lastRenewalAt ?? null,
+                      renewalStatus: "urgent",
+                      failureCount: ct?.failureCount ?? 0,
+                      lastError: ct?.lastError ?? null,
+                      nextRetryAt: ct?.nextRetryAt ?? null,
+                    },
+                  ],
+                  laneCoins: [],
+                },
+              ]
+            : [],
+          alerts: [],
+        };
+      },
+    });
+
+    const reg = await handler(makeReq("POST", "/v1/ncl/admin/series", {
+      adminRole: "write",
+      body: {
+        strike1: "2400000",
+        strike2: "0",
+        expiry: Number(expiry),
+        genesis_txid: "e9".repeat(32),
+        placeholder_burn_txid: BURN_TXID,
+        bind_txids: [BIND_TXID_0],
+        genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+        oracle_pk: bytesToHex(ORACLE_A),
+        oracle_b: bytesToHex(ORACLE_B),
+        oracle_c: bytesToHex(ORACLE_C),
+        backup_pk_a: bytesToHex(BACKUP_A),
+        backup_pk_b: bytesToHex(BACKUP_B),
+      },
+    }));
+    assert.equal(reg?.status, 201);
+    seriesId = String((reg!.body as { series_id: string }).series_id);
+    const series = catalog.getSeries(seriesId)!;
+
+    // Book one Rail B open quote ($500 = 50,000 units) so reserved_open_units is reflected in status!
+    const openQ = await handler(makeReq("POST", "/v1/ncl/quote", {
+      body: { series_id: seriesId, loan_amount_cents: "50000", payout_rail: "usd", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(openQ?.status, 200);
+
+    runner = new NclDeskRunner({
+      catalog,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+      deskPkScript: DESK_VTXO.pkScript,
+      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
+      checkpoint: CHECKPOINT,
+      renewalWindowS: 3 * 86_400,
+      urgentExpiryAlertS: 6 * 3_600,
+      now: () => nowSec,
+      listScriptCoins: async (sc) =>
+        sc === series.vaultPkScriptHex
+          ? [{
+              txid: "f9".repeat(32),
+              vout: 0,
+              value: 100_000,
+              outpointKey: badVaultKey,
+              expiresAt: nowSec + 3_600,
+              prevTx: fakePrevTx(hexToBytes(series.vaultPkScriptHex), 100_000n),
+              assets: [],
+            }]
+          : [],
+      listDeskCoins: async () => [],
+      toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode() }),
+      submitCovenantTx: async () => "00".repeat(32),
+      submitReboardIntent: async () => {
+        throw new Error("emulator busy");
+      },
+    });
+    await runner.renewExpiringSeriesVtxos(nowSec);
+
+    // Keeper token can post heartbeat, cannot read /admin/status (403)
+    const hbOk = await handler(makeReq("POST", "/v1/ncl/admin/keeper/heartbeat", {
+      adminRole: "keeper",
+      body: { keeper_id: "keeper-eu-1", renewed_coins: 2, urgent_alerts: 0 },
+    }));
+    assert.equal(hbOk?.status, 200);
+    const keeperDenied = await handler(makeReq("GET", "/v1/ncl/admin/status", { adminRole: "keeper" }));
+    assert.equal(keeperDenied?.status, 403);
+
+    // Read token gets complete status snapshot with reserved USD float, failure_count=1, and fresh keeper
+    const stRes = await handler(makeReq("GET", "/v1/ncl/admin/status", { adminRole: "read" }));
+    assert.equal(stRes?.status, 200);
+    const stBody = stRes!.body as {
+      quoting: { active: boolean; blockers: string[] };
+      market: { basis_bps: number | null };
+      float: { btc: { pure_sats: string; min_coin_expiry: number | null }; usd: { enabled: boolean; total_units: string; reserved_open_units: string; free_units: string } };
+      upkeep: Array<{ vault_coins: Array<{ failure_count: number; last_error: string | null; next_retry_at: number | null }> }>;
+      keepers: Array<{ keeper_id: string; age_s: number; last_renewed_coins: number }>;
+      alerts: Array<{ kind: string }>;
+    };
+    assert.equal(stBody.quoting.active, true);
+    assert.equal(stBody.market.basis_bps, 10);
+    assert.equal(stBody.float.btc.pure_sats, "5000000");
+    assert.ok(stBody.float.btc.min_coin_expiry !== null);
+    assert.equal(stBody.float.usd.enabled, true);
+    assert.equal(stBody.float.usd.reserved_open_units, "50000");
+    assert.equal(stBody.float.usd.free_units, "200000");
+    assert.equal(stBody.upkeep[0]!.vault_coins[0]!.failure_count, 1);
+    assert.equal(stBody.upkeep[0]!.vault_coins[0]!.last_error, "emulator busy");
+    assert.equal(stBody.upkeep[0]!.vault_coins[0]!.next_retry_at, nowSec + 30);
+    assert.equal(stBody.keepers.length, 1);
+    assert.equal(stBody.keepers[0]!.keeper_id, "keeper-eu-1");
+    assert.equal(stBody.keepers[0]!.age_s, 0);
+
+    // Advance 700s + enable draining + stale oracle -> blockers & keeper_stale alert appear!
+    nowSec += 700;
+    draining = true;
+    oracleAgeOffset = 120;
+    const degraded = await handler(makeReq("GET", "/v1/ncl/admin/status", { adminRole: "read" }));
+    assert.equal(degraded?.status, 200);
+    const degBody = degraded!.body as { quoting: { active: boolean; blockers: string[] }; alerts: Array<{ kind: string }> };
+    assert.equal(degBody.quoting.active, false);
+    assert.ok(degBody.quoting.blockers.includes("draining"));
+    assert.ok(degBody.quoting.blockers.includes("oracle_stale"));
+    assert.ok(degBody.alerts.some((a) => a.kind === "keeper_stale"));
+  } finally {
+    catalog.close();
+    webhookSrv.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

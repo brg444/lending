@@ -331,6 +331,7 @@ export function surfaceStatus(): { points: number; at: number | null; error: str
 
 let forwardCache: { at: number; curve: ForwardPoint[] } | null = null;
 let forwardInflight: Promise<ForwardPoint[]> | null = null;
+let forwardLastError: string | null = null;
 
 async function readFutures(): Promise<ForwardPoint[]> {
   const res = await fetch(FUTURE_BOOK_URL, { signal: AbortSignal.timeout(8_000) });
@@ -351,11 +352,17 @@ export async function fetchForwardCurve(now = Date.now()): Promise<ForwardPoint[
     }
     const curve = await forwardInflight;
     forwardCache = { at: Date.now(), curve };
+    forwardLastError = null;
     return curve;
   } catch (err) {
+    forwardLastError = err instanceof Error ? err.message : "deribit futures unavailable";
     if (forwardCache && now - forwardCache.at < 300_000) return forwardCache.curve;
     throw err;
   }
+}
+
+export function forwardStatus(): { points: number; at: number | null; error: string | null } {
+  return { points: forwardCache?.curve.length ?? 0, at: forwardCache?.at ?? null, error: forwardLastError };
 }
 
 /** Deribit BTCUSD index, in cents. Null when the feed does not answer. */

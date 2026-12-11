@@ -1,5 +1,6 @@
 import path from "node:path";
 
+import { createAlertWebhook } from "../protocol/alerts.ts";
 import { hexToBytes } from "../protocol/hex.ts";
 import { networkProfile } from "../protocol/network.ts";
 import { startDiaFeed } from "./feed.ts";
@@ -49,6 +50,7 @@ const peerOracles = (process.env.PEER_ORACLE_URLS ?? "")
   .filter(Boolean);
 const peerAdoptDelayS = process.env.PEER_ADOPT_DELAY_S ? Number(process.env.PEER_ADOPT_DELAY_S) : undefined;
 const peerWaitS = process.env.PEER_WAIT_S ? Number(process.env.PEER_WAIT_S) : undefined;
+const alertWebhook = createAlertWebhook({ url: process.env.ALERT_WEBHOOK_URL });
 if (!Number.isInteger(port) || port < 0) throw new Error("PORT");
 if (!Number.isInteger(sampleEveryMs) || sampleEveryMs < 0) throw new Error("SAMPLE_MS");
 if (peerAdoptDelayS !== undefined && (!Number.isFinite(peerAdoptDelayS) || peerAdoptDelayS < 0)) {
@@ -70,6 +72,18 @@ const oracle = await createOracle({
   peerOracles,
   peerAdoptDelayS,
   peerWaitS,
+  onEquivocationAlert: (alert) => {
+    void alertWebhook.send({
+      id: `oracle_equivocation:${alert.expiry}`,
+      severity: "critical",
+      kind: "oracle_equivocation",
+      source: "oracle",
+      network: profile.id,
+      message: `Oracle peer equivocation detected for expiry ${alert.expiry}; co-signing halted`,
+      occurredAt: alert.detectedAt,
+      details: alert as unknown as Record<string, unknown>,
+    });
+  },
   pull: () => feed.latest(),
   sampleEveryMs: sampleInterval,
 });

@@ -24,6 +24,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import os from "node:os";
 
 import {
   CSVMultisigTapscript,
@@ -41,6 +42,7 @@ import {
   NCL_DEFAULT_URGENT_EXPIRY_ALERT_S,
   type NclUrgentExpiryAlert,
 } from "../desk/ncl-runner.ts";
+import { createAlertWebhook } from "../protocol/alerts.ts";
 import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
 import { assertNetworkMatch, networkProfile } from "../protocol/network.ts";
 import { bindNclSeries } from "../protocol/ncl-contracts.ts";
@@ -94,6 +96,9 @@ async function main() {
     Math.floor(process.env.NCL_URGENT_ALERT_S?.trim() ? Number(process.env.NCL_URGENT_ALERT_S) : NCL_DEFAULT_URGENT_EXPIRY_ALERT_S),
   );
   const intervalMs = process.env.NCL_KEEPER_INTERVAL_MS?.trim() ? Number(process.env.NCL_KEEPER_INTERVAL_MS) : 60_000;
+  const keeperToken = process.env.KEEPER_TOKEN?.trim() || "";
+  const keeperId = process.env.KEEPER_ID?.trim() || os.hostname();
+  const alertWebhook = createAlertWebhook({ url: process.env.ALERT_WEBHOOK_URL });
 
   const ark = new RestArkProvider(arkUrl);
   const indexer = new RestIndexerProvider(arkUrl);
@@ -171,6 +176,8 @@ async function main() {
     const body = (await res.json()) as { series?: WireSeriesItem[] };
     const list = Array.isArray(body.series) ? body.series : [];
 
+    let totalRenewed = 0;
+    let totalUrgent = 0;
     for (const item of list) {
       const bound = bindNclSeries({
         strike1: BigInt(item.strike1),
@@ -201,6 +208,7 @@ async function main() {
         if (v.assets.length > 0 || v.expiresAt == null) continue;
         const rem = v.expiresAt - now;
         if (rem <= urgentWindowS) {
+          totalUrgent += 1;
           const alert: NclUrgentExpiryAlert = {
             seriesId: item.series_id,
             symbol: item.symbol,
@@ -211,6 +219,16 @@ async function main() {
             secondsRemaining: rem,
           };
           console.error(`URGENT NCL EXPIRY ALERT ${JSON.stringify(alert)}`);
+          void alertWebhook.send({
+            id: `urgent_expiry:vault:${alert.outpointKey}`,
+            severity: "critical",
+            kind: "urgent_expiry",
+            source: `keeper:${keeperId}`,
+            network: netProfile.id,
+            message: `Urgent vault expiry on ${alert.symbol} (${alert.outpointKey}): ${alert.secondsRemaining}s remaining`,
+            occurredAt: now,
+            details: alert as unknown as Record<string, unknown>,
+          });
         }
         if (rem <= renewalWindowS && (cooldown.get(v.outpointKey) ?? 0) <= now) {
           vaultLegs.push({ script: bound.vaultScript, coin: { txid: v.txid, vout: v.vout, value: v.value, prevTx: v.prevTx } });
@@ -226,6 +244,7 @@ async function main() {
           if (!hasCtrl || lane.expiresAt == null) continue;
           const rem = lane.expiresAt - now;
           if (rem <= urgentWindowS) {
+            totalUrgent += 1;
             const alert: NclUrgentExpiryAlert = {
               seriesId: item.series_id,
               symbol: item.symbol,
@@ -236,6 +255,16 @@ async function main() {
               secondsRemaining: rem,
             };
             console.error(`URGENT NCL EXPIRY ALERT ${JSON.stringify(alert)}`);
+            void alertWebhook.send({
+              id: `urgent_expiry:mint_lane:${alert.outpointKey}`,
+              severity: "critical",
+              kind: "urgent_expiry",
+              source: `keeper:${keeperId}`,
+              network: netProfile.id,
+              message: `Urgent mint_lane expiry on ${alert.symbol} (${alert.outpointKey}): ${alert.secondsRemaining}s remaining`,
+              occurredAt: now,
+              details: alert as unknown as Record<string, unknown>,
+            });
           }
           if (rem <= renewalWindowS && (cooldown.get(lane.outpointKey) ?? 0) <= now) {
             laneLegs.push({
@@ -247,8 +276,26 @@ async function main() {
         }
       }
 
-      if (vaultLegs.length > 0) await submitGroup(`${item.symbol} vault`, vaultLegs, vaultKeys, now);
-      if (laneLegs.length > 0) await submitGroup(`${item.symbol} mint_lane`, laneLegs, laneKeys, now);
+      if (vaultLegs.length > 0) totalRenewed += await submitGroup(`${item.symbol} vault`, vaultLegs, vaultKeys, now);
+      if (laneLegs.length > 0) totalRenewed += await submitGroup(`${item.symbol} mint_lane`, laneLegs, laneKeys, now);
+    }
+
+    if (keeperToken) {
+      await fetch(`${deskOrigin}/api/v1/ncl/admin/keeper/heartbeat`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${keeperToken}`,
+        },
+        body: JSON.stringify({
+          keeper_id: keeperId,
+          renewed_coins: totalRenewed,
+          urgent_alerts: totalUrgent,
+        }),
+        signal: AbortSignal.timeout(8_000),
+      }).catch((err) => {
+        console.error("[ncl-keeper] heartbeat failed:", err instanceof Error ? err.message : err);
+      });
     }
   }
 

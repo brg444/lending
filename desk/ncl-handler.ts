@@ -98,6 +98,92 @@ export type NclSeriesRedeemTriggerResult = {
   error?: string;
 };
 
+export type NclAdminOracleHealth = {
+  slot: 0 | 1 | 2;
+  pubkey: string;
+  url: string | null;
+  reachable: boolean;
+  keyMismatch: boolean;
+  latestCents: string | null;
+  latestAgeS: number | null;
+  equivocationAlerts: Array<{ expiry: number; detectedAt: number; peers: unknown[] }>;
+  checkedAt: number;
+  error: string | null;
+};
+
+export type NclAdminUpkeepCoin = {
+  outpoint: string;
+  valueSats: string;
+  createdAt: number | null;
+  expiresAt: number | null;
+  secondsRemaining: number | null;
+  inRenewalWindow: boolean;
+  urgent: boolean;
+  lastRenewalAt: number | null;
+  renewalStatus: "healthy" | "due" | "cooldown" | "retrying" | "urgent";
+  failureCount: number;
+  lastError: string | null;
+  nextRetryAt: number | null;
+};
+
+export type NclAdminSeriesUpkeep = {
+  seriesId: string;
+  symbol: string;
+  expiry: number;
+  active: boolean;
+  acceptingOpens: boolean;
+  lanes: {
+    total: number;
+    free: number;
+    leased: number;
+    fundedWaiting: number;
+  };
+  vaultCoins: NclAdminUpkeepCoin[];
+  laneCoins: NclAdminUpkeepCoin[];
+};
+
+export type NclAdminAlert = {
+  id: string;
+  severity: "warning" | "critical";
+  kind: "urgent_expiry" | "oracle_equivocation" | "feed_stale" | "float_low" | "keeper_stale";
+  seriesId: string | null;
+  message: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  details: Record<string, unknown>;
+};
+
+export type NclAdminStatusInput = {
+  commit: string;
+  spotExchangeCents: bigint | null;
+  spotExchangeAgeS: number | null;
+  spotExchangeSources: string[];
+  spotDiaCents: bigint | null;
+  spotDiaAgeS: number | null;
+  deribit: {
+    source: "deribit" | "override";
+    volOverride: number | null;
+    surfacePoints: number;
+    surfaceAgeS: number | null;
+    surfaceError: string | null;
+    forwardPoints: number;
+    forwardAgeS: number | null;
+  };
+  oracles: NclAdminOracleHealth[];
+  btcFloat: {
+    pureSats: bigint;
+    coinCount: number;
+    minCoinExpiry: number | null;
+    maxCoinExpiry: number | null;
+  };
+  usdFloat: {
+    totalUnits: bigint;
+    coinCount: number;
+  };
+  upkeep: NclAdminSeriesUpkeep[];
+  alerts: NclAdminAlert[];
+};
+
 export type NclDeskContext = {
   catalog: NclCatalog;
   mmId: string;
@@ -154,6 +240,8 @@ export type NclDeskContext = {
   getLongHolderSummary?: (series: NclRegisteredSeries) => Promise<NclLongHolderSummary | null>;
   /** Optional manual Short redemption trigger for `POST /v1/ncl/admin/maturity/:seriesId/redeem`. */
   triggerSeriesShortRedeem?: (series: NclRegisteredSeries) => Promise<NclSeriesRedeemTriggerResult>;
+  /** Optional live status & upkeep snapshot provider for `GET /v1/ncl/admin/status`. */
+  getAdminStatusSnapshot?: (nowSec: number) => Promise<NclAdminStatusInput>;
 };
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -356,6 +444,10 @@ export function createNclApiHandler(ctx: NclDeskContext) {
   const exitDelay = ctx.exitDelayS ?? EXIT;
   const maxOpenPerCaller = ctx.maxOpenQuotesPerCaller ?? DEFAULT_MAX_OPEN_PER_CALLER;
   const usdDecimals = ctx.usdDecimals ?? 2;
+  const keeperHeartbeats = new Map<
+    string,
+    { keeperId: string; lastSeenAt: number; lastRenewedCoins: number; lastUrgentAlerts: number }
+  >();
 
   async function resolveMarketEnvForSeries(
     series: NclRegisteredSeries,
@@ -1206,6 +1298,250 @@ export function createNclApiHandler(ctx: NclDeskContext) {
           burned_sats: out.burnedSats.toString(),
           payout_sats: out.payoutSats.toString(),
           ...(out.error ? { error: out.error } : {}),
+        },
+      };
+    }
+
+    // 3h. POST /v1/ncl/admin/keeper/heartbeat — Standalone keeper liveness ping (keeper, read, or write token)
+    if (method === "POST" && pathname === "/v1/ncl/admin/keeper/heartbeat") {
+      const denied = requireAdmin(req, "keeper");
+      if (denied) return denied;
+      let raw: unknown;
+      try {
+        raw = await req.readBody(2_048);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "bad request";
+        return { status: msg === "body too large" ? 413 : 400, body: { error: msg } };
+      }
+      const body = asObject(raw);
+      if (!body) return { status: 400, body: { error: "json" } };
+      const keeperId = typeof body.keeper_id === "string" ? body.keeper_id.trim() : "";
+      if (!keeperId || keeperId.length > 128) {
+        return { status: 400, body: { error: "invalid keeper_id" } };
+      }
+      const renewedCoins =
+        typeof body.renewed_coins === "number" && Number.isFinite(body.renewed_coins) && body.renewed_coins >= 0
+          ? Math.floor(body.renewed_coins)
+          : 0;
+      const urgentAlerts =
+        typeof body.urgent_alerts === "number" && Number.isFinite(body.urgent_alerts) && body.urgent_alerts >= 0
+          ? Math.floor(body.urgent_alerts)
+          : 0;
+      const now = nowSec();
+      keeperHeartbeats.set(keeperId, {
+        keeperId,
+        lastSeenAt: now,
+        lastRenewedCoins: renewedCoins,
+        lastUrgentAlerts: urgentAlerts,
+      });
+      if (keeperHeartbeats.size > 50) {
+        const oldest = keeperHeartbeats.keys().next().value;
+        if (oldest !== undefined) keeperHeartbeats.delete(oldest);
+      }
+      return { status: 200, body: { ok: true, keeper_id: keeperId, last_seen_at: now } };
+    }
+
+    // 3i. GET /v1/ncl/admin/status — Health strip + Liquidity and upkeep snapshot (read or write admin)
+    if (method === "GET" && pathname === "/v1/ncl/admin/status") {
+      const denied = requireAdmin(req, "read");
+      if (denied) return denied;
+      const now = nowSec();
+      const snapshot: NclAdminStatusInput = ctx.getAdminStatusSnapshot
+        ? await ctx.getAdminStatusSnapshot(now)
+        : {
+            commit: "unknown",
+            spotExchangeCents: null,
+            spotExchangeAgeS: null,
+            spotExchangeSources: [],
+            spotDiaCents: ctx.getOracle().spot?.cents ?? null,
+            spotDiaAgeS: ctx.getOracle().spot ? Math.max(0, now - ctx.getOracle().spot!.time) : null,
+            deribit: {
+              source: ctx.volOverride != null ? "override" : "deribit",
+              volOverride: ctx.volOverride,
+              surfacePoints: 0,
+              surfaceAgeS: null,
+              surfaceError: null,
+              forwardPoints: 0,
+              forwardAgeS: null,
+            },
+            oracles: [],
+            btcFloat: {
+              pureSats: await ctx.getDeskBtcFloatSats().catch(() => 0n),
+              coinCount: 0,
+              minCoinExpiry: null,
+              maxCoinExpiry: null,
+            },
+            usdFloat: {
+              totalUnits: ctx.getDeskUsdFloatUnits ? await ctx.getDeskUsdFloatUnits().catch(() => 0n) : 0n,
+              coinCount: 0,
+            },
+            upkeep: [],
+            alerts: [],
+          };
+
+      const reservedOpenBtc = ctx.catalog.activeOpenBtcOutlaySats(now);
+      const reservedExitBtc = ctx.catalog.activeExitBtcOutlaySats(now);
+      const totalReservedBtc = reservedOpenBtc + reservedExitBtc;
+      const freeBtc = snapshot.btcFloat.pureSats > totalReservedBtc ? snapshot.btcFloat.pureSats - totalReservedBtc : 0n;
+
+      const reservedOpenUsd = ctx.catalog.activeOpenUsdOutlayUnits(now);
+      const freeUsd = snapshot.usdFloat.totalUnits > reservedOpenUsd ? snapshot.usdFloat.totalUnits - reservedOpenUsd : 0n;
+
+      const basisBps =
+        snapshot.spotExchangeCents && snapshot.spotExchangeCents > 0n && snapshot.spotDiaCents && snapshot.spotDiaCents > 0n
+          ? Math.round(
+              (Math.abs(Number(snapshot.spotDiaCents - snapshot.spotExchangeCents)) / Number(snapshot.spotExchangeCents)) * 10_000,
+            )
+          : null;
+
+      const blockers: string[] = [];
+      if (ctx.isDraining()) blockers.push("draining");
+      if (ctx.fundingRate == null || !Number.isFinite(ctx.fundingRate) || ctx.fundingRate <= 0) {
+        blockers.push("funding_rate_missing");
+      }
+      const oracleInfo = ctx.getOracle();
+      if (oracleInfo.keyMismatch) blockers.push("oracle_key_mismatch");
+      if (snapshot.spotDiaAgeS !== null && snapshot.spotDiaAgeS > 90) blockers.push("oracle_stale");
+      if (snapshot.spotExchangeCents == null) blockers.push("spot_unavailable");
+      if (basisBps !== null && basisBps > 100) blockers.push("price_basis");
+      if (snapshot.deribit.source === "deribit" && snapshot.deribit.surfacePoints === 0) {
+        blockers.push("deribit_unavailable");
+      }
+      const quotableSeries = ctx.catalog.listSeries({ activeOnly: true, acceptingOpensOnly: true, nowSec: now });
+      if (quotableSeries.length === 0) blockers.push("no_active_series");
+
+      const alerts: NclAdminAlert[] = [...snapshot.alerts];
+      const keepers = [...keeperHeartbeats.values()]
+        .sort((a, b) => a.keeperId.localeCompare(b.keeperId))
+        .map((k) => {
+          const ageS = Math.max(0, now - k.lastSeenAt);
+          if (ageS > 600) {
+            alerts.push({
+              id: `keeper_stale:${k.keeperId}`,
+              severity: "warning",
+              kind: "keeper_stale",
+              seriesId: null,
+              message: `Standalone keeper ${k.keeperId} has not reported in ${ageS}s`,
+              firstSeenAt: k.lastSeenAt + 600,
+              lastSeenAt: now,
+              details: { keeper_id: k.keeperId, age_s: ageS },
+            });
+          }
+          return {
+            keeper_id: k.keeperId,
+            last_seen_at: k.lastSeenAt,
+            age_s: ageS,
+            last_renewed_coins: k.lastRenewedCoins,
+            last_urgent_alerts: k.lastUrgentAlerts,
+          };
+        });
+
+      const formatCoin = (c: NclAdminUpkeepCoin) => ({
+        outpoint: c.outpoint,
+        value_sats: c.valueSats,
+        created_at: c.createdAt,
+        expires_at: c.expiresAt,
+        seconds_remaining: c.secondsRemaining,
+        in_renewal_window: c.inRenewalWindow,
+        urgent: c.urgent,
+        last_renewal_at: c.lastRenewalAt,
+        renewal_status: c.renewalStatus,
+        failure_count: c.failureCount,
+        last_error: c.lastError,
+        next_retry_at: c.nextRetryAt,
+      });
+
+      return {
+        status: 200,
+        body: {
+          generated_at: now,
+          network: ctx.network,
+          mm_id: ctx.mmId,
+          commit: snapshot.commit,
+          draining: ctx.isDraining(),
+          quoting: {
+            active: blockers.length === 0,
+            blockers,
+          },
+          market: {
+            spot_exchange_cents: snapshot.spotExchangeCents ? snapshot.spotExchangeCents.toString() : null,
+            spot_exchange_age_s: snapshot.spotExchangeAgeS,
+            spot_exchange_sources: snapshot.spotExchangeSources,
+            spot_dia_cents: snapshot.spotDiaCents ? snapshot.spotDiaCents.toString() : null,
+            spot_dia_age_s: snapshot.spotDiaAgeS,
+            basis_bps: basisBps,
+            deribit: {
+              source: snapshot.deribit.source,
+              vol_override: snapshot.deribit.volOverride,
+              surface_points: snapshot.deribit.surfacePoints,
+              surface_age_s: snapshot.deribit.surfaceAgeS,
+              surface_error: snapshot.deribit.surfaceError,
+              forward_points: snapshot.deribit.forwardPoints,
+              forward_age_s: snapshot.deribit.forwardAgeS,
+            },
+          },
+          oracles: snapshot.oracles.map((o) => ({
+            slot: o.slot,
+            pubkey: o.pubkey,
+            url: o.url,
+            reachable: o.reachable,
+            key_mismatch: o.keyMismatch,
+            latest_cents: o.latestCents,
+            latest_age_s: o.latestAgeS,
+            equivocation_alerts: o.equivocationAlerts.map((a) => ({
+              expiry: a.expiry,
+              detected_at: a.detectedAt,
+              peers: a.peers,
+            })),
+            checked_at: o.checkedAt,
+            error: o.error,
+          })),
+          float: {
+            btc: {
+              pure_sats: snapshot.btcFloat.pureSats.toString(),
+              reserved_open_sats: reservedOpenBtc.toString(),
+              reserved_exit_sats: reservedExitBtc.toString(),
+              free_sats: freeBtc.toString(),
+              coin_count: snapshot.btcFloat.coinCount,
+              min_coin_expiry: snapshot.btcFloat.minCoinExpiry,
+              max_coin_expiry: snapshot.btcFloat.maxCoinExpiry,
+            },
+            usd: {
+              enabled: Boolean(ctx.usdAssetId),
+              asset_id: ctx.usdAssetId ?? null,
+              decimals: usdDecimals,
+              total_units: snapshot.usdFloat.totalUnits.toString(),
+              reserved_open_units: reservedOpenUsd.toString(),
+              free_units: freeUsd.toString(),
+              coin_count: snapshot.usdFloat.coinCount,
+            },
+          },
+          upkeep: snapshot.upkeep.map((u) => ({
+            series_id: u.seriesId,
+            symbol: u.symbol,
+            expiry: u.expiry,
+            active: u.active,
+            accepting_opens: u.acceptingOpens,
+            lanes: {
+              total: u.lanes.total,
+              free: u.lanes.free,
+              leased: u.lanes.leased,
+              funded_waiting: u.lanes.fundedWaiting,
+            },
+            vault_coins: u.vaultCoins.map(formatCoin),
+            lane_coins: u.laneCoins.map(formatCoin),
+          })),
+          keepers,
+          alerts: alerts.map((a) => ({
+            id: a.id,
+            severity: a.severity,
+            kind: a.kind,
+            series_id: a.seriesId,
+            message: a.message,
+            first_seen_at: a.firstSeenAt,
+            last_seen_at: a.lastSeenAt,
+            details: a.details,
+          })),
         },
       };
     }

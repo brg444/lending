@@ -206,6 +206,15 @@ export class NclLanePool {
     }
     return n;
   }
+
+  /** Active leased lane outpoint keys. */
+  leasedKeys(nowMs = Date.now()): Set<string> {
+    const out = new Set<string>();
+    for (const [k, until] of this.leased) {
+      if (until > nowMs) out.add(k);
+    }
+    return out;
+  }
 }
 
 type SeriesDbRow = {

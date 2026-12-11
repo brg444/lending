@@ -104,6 +104,22 @@ export type NclSeriesRedeemResult = {
   error?: string;
 };
 
+export type NclRenewalCoinTelemetry = {
+  lastRenewalAt: number | null;
+  failureCount: number;
+  lastError: string | null;
+  nextRetryAt: number | null;
+};
+
+export type NclUpkeepTelemetry = {
+  renewalWindowS: number;
+  urgentExpiryAlertS: number;
+  leasedLaneOutpoints: Set<string>;
+  fundedWaitingBySeries: Map<string, number>;
+  coinTelemetry: Map<string, NclRenewalCoinTelemetry>;
+  activeUrgentAlerts: Map<string, { alert: NclUrgentExpiryAlert; firstSeenAt: number; lastSeenAt: number }>;
+};
+
 function coinAssetAmount(coin: AssetCoin, assetId: string): bigint {
   let sum = 0n;
   for (const a of coin.assets ?? []) {
@@ -182,6 +198,9 @@ export class NclDeskRunner {
   private readonly lanePool: NclLanePool;
   private readonly boundCache = new Map<string, BoundNclSeries>();
   private readonly reboardCooldown = new Map<string, number>();
+  private readonly renewalTelemetry = new Map<string, NclRenewalCoinTelemetry>();
+  private readonly fundedWaitingBySeries = new Map<string, number>();
+  private readonly activeUrgentAlerts = new Map<string, { alert: NclUrgentExpiryAlert; firstSeenAt: number; lastSeenAt: number }>();
   private readonly fundedLogged = new Set<string>();
   private readonly failedReasonByQuote = new Map<string, string>();
   private running = false;
@@ -206,6 +225,18 @@ export class NclDeskRunner {
       this.boundCache.set(series.seriesId, cached);
     }
     return cached;
+  }
+
+  /** Snapshot of live renewal telemetry, lane leases, waiting funded intents, and active urgent alerts. */
+  getUpkeepTelemetry(nowMs = Date.now()): NclUpkeepTelemetry {
+    return {
+      renewalWindowS: this.deps.renewalWindowS ?? NCL_DEFAULT_RENEWAL_WINDOW_S,
+      urgentExpiryAlertS: Math.max(0, Math.floor(this.deps.urgentExpiryAlertS ?? NCL_DEFAULT_URGENT_EXPIRY_ALERT_S)),
+      leasedLaneOutpoints: this.lanePool.leasedKeys(nowMs),
+      fundedWaitingBySeries: new Map(this.fundedWaitingBySeries),
+      coinTelemetry: new Map(this.renewalTelemetry),
+      activeUrgentAlerts: new Map(this.activeUrgentAlerts),
+    };
   }
 
   /** Run one serialized housekeeping tick (safe to call from a 10s interval). */
@@ -247,6 +278,7 @@ export class NclDeskRunner {
   }
 
   async fillFundedOpenQuotes(now = this.nowSec()): Promise<number> {
+    this.fundedWaitingBySeries.clear();
     const quotes = this.deps.catalog.listOpenQuotes("open").filter((q) => q.deadline > now);
     if (quotes.length === 0) return 0;
 
@@ -325,6 +357,7 @@ export class NclDeskRunner {
     );
     const laneKey = this.lanePool.acquire(validLanes.map((c) => c.outpointKey), now * 1000);
     if (!laneKey) {
+      this.fundedWaitingBySeries.set(series.seriesId, (this.fundedWaitingBySeries.get(series.seriesId) ?? 0) + 1);
       recordOpenFailure("mint lane busy");
       return false;
     }
@@ -875,6 +908,28 @@ export class NclDeskRunner {
     return total;
   }
 
+  private noteRenewalSuccess(outpointKey: string, now: number): void {
+    this.reboardCooldown.set(outpointKey, now + 300);
+    this.renewalTelemetry.set(outpointKey, {
+      lastRenewalAt: now,
+      failureCount: 0,
+      lastError: null,
+      nextRetryAt: null,
+    });
+  }
+
+  private noteRenewalFailure(outpointKey: string, errMsg: string, now: number): void {
+    const prev = this.renewalTelemetry.get(outpointKey);
+    const failureCount = (prev?.failureCount ?? 0) + 1;
+    const backoffS = Math.min(300, 30 * failureCount);
+    this.renewalTelemetry.set(outpointKey, {
+      lastRenewalAt: prev?.lastRenewalAt ?? null,
+      failureCount,
+      lastError: errMsg,
+      nextRetryAt: now + backoffS,
+    });
+  }
+
   private async submitReboardGroup(
     label: string,
     legs: readonly NclReboardLeg[],
@@ -892,12 +947,14 @@ export class NclDeskRunner {
           cosignerPubkeyHex: this.deps.cosignerPubkeyHex,
         });
         await this.deps.submitReboardIntent(proof);
-        for (const k of batchKeys) this.reboardCooldown.set(k, now + 300);
+        for (const k of batchKeys) this.noteRenewalSuccess(k, now);
         renewed += batchLegs.length;
         this.log(`ncl renewed ${batchLegs.length} ${label} VTXO(s)`);
       } catch (err) {
         if (batchLegs.length === 1) {
-          this.log(`ncl ${label} renewal failed (${batchKeys[0]}): ${err instanceof Error ? err.message : String(err)}`);
+          const msg = err instanceof Error ? err.message : String(err);
+          this.noteRenewalFailure(batchKeys[0]!, msg, now);
+          this.log(`ncl ${label} renewal failed (${batchKeys[0]}): ${msg}`);
           continue;
         }
         // Fallback per-leg so a single stale/rejected coin never stalls healthy siblings.
@@ -911,12 +968,12 @@ export class NclDeskRunner {
               cosignerPubkeyHex: this.deps.cosignerPubkeyHex,
             });
             await this.deps.submitReboardIntent(single);
-            this.reboardCooldown.set(batchKeys[j]!, now + 300);
+            this.noteRenewalSuccess(batchKeys[j]!, now);
             renewed += 1;
           } catch (singleErr) {
-            this.log(
-              `ncl ${label} leg renewal failed (${batchKeys[j]}): ${singleErr instanceof Error ? singleErr.message : String(singleErr)}`,
-            );
+            const msg = singleErr instanceof Error ? singleErr.message : String(singleErr);
+            this.noteRenewalFailure(batchKeys[j]!, msg, now);
+            this.log(`ncl ${label} leg renewal failed (${batchKeys[j]}): ${msg}`);
           }
         }
       }
@@ -937,6 +994,18 @@ export class NclDeskRunner {
     const urgentWindowS = Math.max(0, Math.floor(this.deps.urgentExpiryAlertS ?? NCL_DEFAULT_URGENT_EXPIRY_ALERT_S));
     const allSeries = this.deps.catalog.listSeries();
     if (allSeries.length === 0) return { renewedCoins: 0, urgentAlerts: 0 };
+
+    const seenUrgentKeys = new Set<string>();
+    const trackUrgent = (alert: NclUrgentExpiryAlert) => {
+      const k = `${alert.kind}:${alert.outpointKey}`;
+      seenUrgentKeys.add(k);
+      const prev = this.activeUrgentAlerts.get(k);
+      this.activeUrgentAlerts.set(k, {
+        alert,
+        firstSeenAt: prev?.firstSeenAt ?? now,
+        lastSeenAt: now,
+      });
+    };
 
     let renewedCoins = 0;
     let urgentAlerts = 0;
@@ -964,12 +1033,14 @@ export class NclDeskRunner {
             expiresAt: v.expiresAt,
             secondsRemaining: remainingS,
           };
+          trackUrgent(alert);
           console.error(`URGENT NCL EXPIRY ALERT ${JSON.stringify(alert)}`);
           this.deps.onUrgentExpiryAlert?.(alert);
         }
         if (remainingS > renewalWindowS) continue;
         const cooledUntil = this.reboardCooldown.get(v.outpointKey) ?? 0;
-        if (cooledUntil > now) continue;
+        const retryAt = this.renewalTelemetry.get(v.outpointKey)?.nextRetryAt ?? 0;
+        if (cooledUntil > now || retryAt > now) continue;
         vaultLegs.push({
           script: bound.vaultScript,
           coin: {
@@ -1000,12 +1071,14 @@ export class NclDeskRunner {
               expiresAt: lane.expiresAt,
               secondsRemaining: remainingS,
             };
+            trackUrgent(alert);
             console.error(`URGENT NCL EXPIRY ALERT ${JSON.stringify(alert)}`);
             this.deps.onUrgentExpiryAlert?.(alert);
           }
           if (remainingS > renewalWindowS) continue;
           const cooledUntil = this.reboardCooldown.get(lane.outpointKey) ?? 0;
-          if (cooledUntil > now) continue;
+          const retryAt = this.renewalTelemetry.get(lane.outpointKey)?.nextRetryAt ?? 0;
+          if (cooledUntil > now || retryAt > now) continue;
           laneLegs.push({
             script: bound.mintScript,
             coin: {
@@ -1027,6 +1100,10 @@ export class NclDeskRunner {
       if (laneLegs.length > 0) {
         renewedCoins += await this.submitReboardGroup(`${series.symbol} mint_lane`, laneLegs, laneKeys, batchSize, now);
       }
+    }
+
+    for (const k of this.activeUrgentAlerts.keys()) {
+      if (!seenUrgentKeys.has(k)) this.activeUrgentAlerts.delete(k);
     }
     return { renewedCoins, urgentAlerts };
   }
