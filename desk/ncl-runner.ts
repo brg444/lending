@@ -28,8 +28,22 @@ import {
 } from "./ncl-catalog.ts";
 import { bindRegisteredSeries } from "./ncl-handler.ts";
 
+export const NCL_DEFAULT_RENEWAL_WINDOW_S = 3 * 86_400; // 3 days (zero-fee on mainnet <= 2,505,216s and Mutinynet <= 518,656s)
+export const NCL_DEFAULT_REBOARD_BATCH_SIZE = 4;
+export const NCL_DEFAULT_URGENT_EXPIRY_ALERT_S = 6 * 3_600; // 6 hours
+
 export type NclIndexedCoin = AssetCoin & {
   outpointKey: string;
+};
+
+export type NclUrgentExpiryAlert = {
+  seriesId: string;
+  symbol: string;
+  kind: "vault" | "mint_lane";
+  outpointKey: string;
+  valueSats: string;
+  expiresAt: number;
+  secondsRemaining: number;
 };
 
 export type NclRunnerDeps = {
@@ -41,7 +55,13 @@ export type NclRunnerDeps = {
   deskPkScript: Uint8Array;
   cosignerPubkeyHex: string;
   checkpoint: CSVMultisigTapscript.Type;
+  /** Seconds before batch expiry to trigger renewal. Defaults to 3 days (`NCL_DEFAULT_RENEWAL_WINDOW_S`). */
   renewalWindowS?: number;
+  /** Maximum legs submitted per renewal intent (default 4). Vault and mint-lane legs are always renewed separately. */
+  maxReboardBatchSize?: number;
+  /** Seconds before expiry to emit an urgent alert if a vault VTXO or active lane is still unrenewed (default 6h). */
+  urgentExpiryAlertS?: number;
+  onUrgentExpiryAlert?: (alert: NclUrgentExpiryAlert) => void;
   now?: () => number;
   /** List spendable VTXOs at a P2TR `pkScriptHex` (with `assets`, `expiresAt`, and optional `prevTx`). */
   listScriptCoins: (pkScriptHex: string) => Promise<NclIndexedCoin[]>;
@@ -63,6 +83,7 @@ export type NclTickSummary = {
   exitFilled: number;
   burnedSeries: number;
   renewedCoins: number;
+  urgentAlerts: number;
   openExpired: number;
   exitExpired: number;
 };
@@ -172,7 +193,7 @@ export class NclDeskRunner {
   /** Run one serialized housekeeping tick (safe to call from a 10s interval). */
   async tick(): Promise<NclTickSummary> {
     if (this.running) {
-      return { openFilled: 0, exitFilled: 0, burnedSeries: 0, renewedCoins: 0, openExpired: 0, exitExpired: 0 };
+      return { openFilled: 0, exitFilled: 0, burnedSeries: 0, renewedCoins: 0, urgentAlerts: 0, openExpired: 0, exitExpired: 0 };
     }
     this.running = true;
     try {
@@ -181,8 +202,16 @@ export class NclDeskRunner {
       const openFilled = await this.fillFundedOpenQuotes(now);
       const exitFilled = await this.fillFundedExitQuotes(now);
       const burnedSeries = await this.rebalancePairedTokens();
-      const renewedCoins = await this.renewExpiringSeriesVtxos(now);
-      return { openFilled, exitFilled, burnedSeries, renewedCoins, openExpired, exitExpired };
+      const renewal = await this.renewExpiringSeriesVtxos(now);
+      return {
+        openFilled,
+        exitFilled,
+        burnedSeries,
+        renewedCoins: renewal.renewedCoins,
+        urgentAlerts: renewal.urgentAlerts,
+        openExpired,
+        exitExpired,
+      };
     } finally {
       this.running = false;
     }
@@ -357,7 +386,7 @@ export class NclDeskRunner {
     now: number,
   ): Promise<boolean> {
     const series = this.deps.catalog.getSeries(quote.seriesId);
-    if (!series || Number(series.expiry) <= now) return false;
+    if (!series || !series.active || Number(series.expiry) <= now) return false;
 
     const intentCoins = await this.deps.listScriptCoins(quote.intentPkScript);
     const reqLong = BigInt(quote.btcNotionalSats);
@@ -469,30 +498,138 @@ export class NclDeskRunner {
     return burnedCount;
   }
 
-  /**
-   * Direct-keeper VTXO batch renewal for `NclMintV1` lanes and `NclVaultV1` collateral coins
-   * within `renewalWindowS` of batch expiry (uses `buildNclReboardProof` + `emulator.submitIntent`).
-   */
-  async renewExpiringSeriesVtxos(now = this.nowSec()): Promise<number> {
-    const renewalWindowS = this.deps.renewalWindowS ?? 86_400;
-    const allSeries = this.deps.catalog.listSeries();
-    if (allSeries.length === 0) return 0;
-
+  private async submitReboardGroup(
+    label: string,
+    legs: readonly NclReboardLeg[],
+    keys: readonly string[],
+    batchSize: number,
+    now: number,
+  ): Promise<number> {
     let renewed = 0;
+    for (let i = 0; i < legs.length; i += batchSize) {
+      const batchLegs = legs.slice(i, i + batchSize);
+      const batchKeys = keys.slice(i, i + batchSize);
+      try {
+        const proof = buildNclReboardProof({
+          legs: batchLegs,
+          cosignerPubkeyHex: this.deps.cosignerPubkeyHex,
+        });
+        await this.deps.submitReboardIntent(proof);
+        for (const k of batchKeys) this.reboardCooldown.set(k, now + 300);
+        renewed += batchLegs.length;
+        this.log(`ncl renewed ${batchLegs.length} ${label} VTXO(s)`);
+      } catch (err) {
+        if (batchLegs.length === 1) {
+          this.log(`ncl ${label} renewal failed (${batchKeys[0]}): ${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
+        // Fallback per-leg so a single stale/rejected coin never stalls healthy siblings.
+        this.log(
+          `ncl ${label} batch (${batchLegs.length} legs) failed (${err instanceof Error ? err.message : String(err)}); retrying per-leg`,
+        );
+        for (let j = 0; j < batchLegs.length; j++) {
+          try {
+            const single = buildNclReboardProof({
+              legs: [batchLegs[j]!],
+              cosignerPubkeyHex: this.deps.cosignerPubkeyHex,
+            });
+            await this.deps.submitReboardIntent(single);
+            this.reboardCooldown.set(batchKeys[j]!, now + 300);
+            renewed += 1;
+          } catch (singleErr) {
+            this.log(
+              `ncl ${label} leg renewal failed (${batchKeys[j]}): ${singleErr instanceof Error ? singleErr.message : String(singleErr)}`,
+            );
+          }
+        }
+      }
+    }
+    return renewed;
+  }
+
+  /**
+   * Permissionless direct-keeper VTXO batch renewal for `NclVaultV1` collateral coins and `NclMintV1` lanes
+   * within `renewalWindowS` (default 3 days — zero-fee on Bitcoin mainnet <= 2,505,216s and Mutinynet <= 518,656s).
+   *
+   * Vault legs and mint-lane legs are always submitted in separate small batches (default max 4 legs) with
+   * automatic per-leg fallback so one bad leg or lane contention can never stall pooled collateral renewal.
+   */
+  async renewExpiringSeriesVtxos(now = this.nowSec()): Promise<{ renewedCoins: number; urgentAlerts: number }> {
+    const renewalWindowS = this.deps.renewalWindowS ?? NCL_DEFAULT_RENEWAL_WINDOW_S;
+    const batchSize = Math.max(1, Math.floor(this.deps.maxReboardBatchSize ?? NCL_DEFAULT_REBOARD_BATCH_SIZE));
+    const urgentWindowS = Math.max(0, Math.floor(this.deps.urgentExpiryAlertS ?? NCL_DEFAULT_URGENT_EXPIRY_ALERT_S));
+    const allSeries = this.deps.catalog.listSeries();
+    if (allSeries.length === 0) return { renewedCoins: 0, urgentAlerts: 0 };
+
+    let renewedCoins = 0;
+    let urgentAlerts = 0;
     for (const series of allSeries) {
       const bound = this.boundSeries(series);
-      const legs: NclReboardLeg[] = [];
-      const legKeys: string[] = [];
+      const vaultLegs: NclReboardLeg[] = [];
+      const vaultKeys: string[] = [];
+      const laneLegs: NclReboardLeg[] = [];
+      const laneKeys: string[] = [];
 
-      // Renew active series' mint lanes (only needed before maturity)
+      // 1. Pooled vault collateral VTXOs (renewed pre- and post-maturity so holders can always redeem).
+      const vaults = await this.deps.listScriptCoins(series.vaultPkScriptHex);
+      for (const v of vaults) {
+        if (!isPureBtcCoin(v)) continue;
+        if (v.expiresAt == null) continue;
+        const remainingS = v.expiresAt - now;
+        if (remainingS <= urgentWindowS) {
+          urgentAlerts += 1;
+          const alert: NclUrgentExpiryAlert = {
+            seriesId: series.seriesId,
+            symbol: series.symbol,
+            kind: "vault",
+            outpointKey: v.outpointKey,
+            valueSats: String(v.value),
+            expiresAt: v.expiresAt,
+            secondsRemaining: remainingS,
+          };
+          console.error(`URGENT NCL EXPIRY ALERT ${JSON.stringify(alert)}`);
+          this.deps.onUrgentExpiryAlert?.(alert);
+        }
+        if (remainingS > renewalWindowS) continue;
+        const cooledUntil = this.reboardCooldown.get(v.outpointKey) ?? 0;
+        if (cooledUntil > now) continue;
+        vaultLegs.push({
+          script: bound.vaultScript,
+          coin: {
+            txid: v.txid,
+            vout: v.vout,
+            value: BigInt(v.value),
+            prevTx: v.prevTx,
+          },
+        });
+        vaultKeys.push(v.outpointKey);
+      }
+
+      // 2. Active series' mint lanes (separate batches so lane contention never blocks vault renewal).
       if (series.active && Number(series.expiry) > now) {
         const lanes = await this.deps.listScriptCoins(series.mintPkScriptHex);
         for (const lane of lanes) {
           if (coinAssetAmount(lane, series.controlAssetId) !== 1n) continue;
-          if (lane.expiresAt == null || lane.expiresAt - now > renewalWindowS) continue;
+          if (lane.expiresAt == null) continue;
+          const remainingS = lane.expiresAt - now;
+          if (remainingS <= urgentWindowS) {
+            urgentAlerts += 1;
+            const alert: NclUrgentExpiryAlert = {
+              seriesId: series.seriesId,
+              symbol: series.symbol,
+              kind: "mint_lane",
+              outpointKey: lane.outpointKey,
+              valueSats: String(lane.value),
+              expiresAt: lane.expiresAt,
+              secondsRemaining: remainingS,
+            };
+            console.error(`URGENT NCL EXPIRY ALERT ${JSON.stringify(alert)}`);
+            this.deps.onUrgentExpiryAlert?.(alert);
+          }
+          if (remainingS > renewalWindowS) continue;
           const cooledUntil = this.reboardCooldown.get(lane.outpointKey) ?? 0;
           if (cooledUntil > now) continue;
-          legs.push({
+          laneLegs.push({
             script: bound.mintScript,
             coin: {
               txid: lane.txid,
@@ -502,43 +639,18 @@ export class NclDeskRunner {
               assets: lane.assets,
             },
           });
-          legKeys.push(lane.outpointKey);
+          laneKeys.push(lane.outpointKey);
         }
       }
 
-      // Renew ALL pooled vault collateral VTXOs (both pre- and post-maturity so holders can always redeem!)
-      const vaults = await this.deps.listScriptCoins(series.vaultPkScriptHex);
-      for (const v of vaults) {
-        if (!isPureBtcCoin(v)) continue;
-        if (v.expiresAt == null || v.expiresAt - now > renewalWindowS) continue;
-        const cooledUntil = this.reboardCooldown.get(v.outpointKey) ?? 0;
-        if (cooledUntil > now) continue;
-        legs.push({
-          script: bound.vaultScript,
-          coin: {
-            txid: v.txid,
-            vout: v.vout,
-            value: BigInt(v.value),
-            prevTx: v.prevTx,
-          },
-        });
-        legKeys.push(v.outpointKey);
+      // Always renew pooled collateral vault VTXOs first, then mint lanes in separate batches.
+      if (vaultLegs.length > 0) {
+        renewedCoins += await this.submitReboardGroup(`${series.symbol} vault`, vaultLegs, vaultKeys, batchSize, now);
       }
-
-      if (legs.length === 0) continue;
-      try {
-        const proof = buildNclReboardProof({
-          legs,
-          cosignerPubkeyHex: this.deps.cosignerPubkeyHex,
-        });
-        await this.deps.submitReboardIntent(proof);
-        for (const k of legKeys) this.reboardCooldown.set(k, now + 300);
-        renewed += legs.length;
-        this.log(`ncl renewed ${legs.length} VTXO(s) for series=${series.symbol}`);
-      } catch (err) {
-        this.log(`ncl renewal failed series=${series.symbol}: ${err instanceof Error ? err.message : String(err)}`);
+      if (laneLegs.length > 0) {
+        renewedCoins += await this.submitReboardGroup(`${series.symbol} mint_lane`, laneLegs, laneKeys, batchSize, now);
       }
     }
-    return renewed;
+    return { renewedCoins, urgentAlerts };
   }
 }

@@ -626,11 +626,12 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         createdAt: nowSec(),
       };
 
-      if (ctx.verifySeriesLive) {
-        const audit = await ctx.verifySeriesLive(record);
-        if (!audit.ok) {
-          return { status: 422, body: { error: "series audit failed", details: audit.errors } };
-        }
+      if (!ctx.verifySeriesLive) {
+        return { status: 503, body: { error: "live series verifier not configured" } };
+      }
+      const audit = await ctx.verifySeriesLive(record);
+      if (!audit.ok) {
+        return { status: 422, body: { error: "series audit failed", details: audit.errors } };
       }
 
       const inserted = ctx.catalog.registerSeries(record);
@@ -866,6 +867,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (!SERIES_ID_RE.test(seriesId)) return { status: 400, body: { error: "invalid series_id" } };
       const series = ctx.catalog.getSeries(seriesId);
       if (!series) return { status: 404, body: { error: "series not found" } };
+      if (!series.active) return { status: 409, body: { error: "series paused" } };
       if (Number(series.expiry) - now <= CLOSE_CUTOFF_S) {
         return { status: 409, body: { error: "close cutoff" } };
       }

@@ -66,7 +66,11 @@ import { adverseOptionSpotAndFair, coinOutlives, optionFillAllowed, optionSpot }
 import { maintainDeskCoins } from "./maintain.ts";
 import { NclLanePool, openNclCatalog } from "./ncl-catalog.ts";
 import { createNclApiHandler } from "./ncl-handler.ts";
-import { NclDeskRunner, type NclIndexedCoin } from "./ncl-runner.ts";
+import {
+  NCL_DEFAULT_RENEWAL_WINDOW_S,
+  NclDeskRunner,
+  type NclIndexedCoin,
+} from "./ncl-runner.ts";
 import { AsyncMutex, RfqLimiter } from "./rate-limit.ts";
 import { processRfqRequest, resolveVolPairForKind } from "./rfq-handler.ts";
 import { spotCents } from "./spot.ts";
@@ -914,6 +918,13 @@ async function listIndexedNclCoins(pkScriptHex: string): Promise<NclIndexedCoin[
   return out;
 }
 
+const nclRenewalWindowS = process.env.NCL_RENEWAL_WINDOW_S?.trim()
+  ? Number(process.env.NCL_RENEWAL_WINDOW_S)
+  : Math.max(renewalWindowS, NCL_DEFAULT_RENEWAL_WINDOW_S);
+if (!Number.isInteger(nclRenewalWindowS) || nclRenewalWindowS < 3_600) {
+  throw new Error("NCL_RENEWAL_WINDOW_S must be an integer >= 3600");
+}
+
 const nclRunner = nclCatalog
   ? new NclDeskRunner({
       catalog: nclCatalog,
@@ -924,7 +935,7 @@ const nclRunner = nclCatalog
       deskPkScript: deskScript.pkScript,
       cosignerPubkeyHex: bytesToHex(await identity.compressedPublicKey()),
       checkpoint: client.checkpoint,
-      renewalWindowS,
+      renewalWindowS: nclRenewalWindowS,
       listScriptCoins: listIndexedNclCoins,
       listDeskCoins: () => listIndexedNclCoins(deskScriptHex),
       toDeskSignedSpend: (coin) => ({

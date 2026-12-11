@@ -39,9 +39,15 @@ export type PeerOracleSpec =
   | string
   | {
       url: string;
-      /** Optional 32-byte x-only hex pubkey pinning this peer's Schnorr signature. */
-      pubkeyHex?: string;
+      /** Required 32-byte x-only hex pubkey pinning this peer's Schnorr signature. */
+      pubkeyHex: string;
     };
+
+export type EquivocationAlert = {
+  expiry: number;
+  detectedAt: number;
+  peers: { oraclePk: string; cents: string; time: number }[];
+};
 
 export type OracleDeps = {
   dataDir: string;
@@ -59,51 +65,76 @@ export type OracleDeps = {
   /** How often the background finalizer checks for settled close windows. Default 1000ms (0 disables). */
   finalizeEveryMs?: number;
   /**
-   * Ordered peer oracles consulted before finalizing locally so a 2-of-3 quorum converges on
-   * one canonical DIA print per expiry. Peers are checked in priority order (e.g. primary first).
-   * A peer's fixing is only adopted if its pinned DIA EIP-712 signature and close-window timestamp
-   * verify cryptographically, and anti-equivocation (`PRIMARY KEY (expiry)`) is never violated.
+   * Pinned peer oracles consulted before finalizing locally so a 2-of-3 quorum converges on
+   * one canonical DIA print per expiry without enabling split-view attacks:
+   *  - Every peer MUST pin a 32-byte x-only pubkey (either `pubkeyHex` or `#<64-hex>` fragment).
+   *  - HTTPS is required for all non-loopback hosts.
+   *  - ALL peers are queried in parallel; any valid conflict halts signing for that expiry and raises an alert.
+   * Recommended 3-oracle topology:
+   *  - Primary A: no peers (`peerOracles: []`)
+   *  - Follower B: `peerOracles: [A, C]`, `peerAdoptDelayS: 0`, `peerWaitS: 15`
+   *  - Follower C: `peerOracles: [A, B]`, `peerAdoptDelayS: 10`, `peerWaitS: 45`
    */
   peerOracles?: readonly PeerOracleSpec[];
   /**
+   * Seconds after `expiry + lagS` to wait before adopting a single-peer fixing when fewer than 2 peers
+   * have published yet (2+ agreeing peers are always adopted immediately). Default 0s (set to ~10s on C).
+   */
+  peerAdoptDelayS?: number;
+  /**
    * Seconds after `expiry + lagS + FIXING_GRACE_S` to wait for a peer fixing before falling back
-   * to local sample selection (only applies when `peerOracles` is non-empty). Default 15s.
+   * to local sample selection (only applies when `peerOracles` is non-empty). Default 15s (set to ~45s on C).
    */
   peerWaitS?: number;
   /** Per-request HTTP timeout when querying peer oracles. Default 4000ms. */
   peerTimeoutMs?: number;
+  /** Optional callback invoked when conflicting valid fixings are observed across peers. */
+  onEquivocationAlert?: (alert: EquivocationAlert) => void;
   now?: () => number;
 };
 
 type NormalizedPeer = {
   origin: string;
-  pubkeyHex?: string;
+  pubkeyHex: string;
 };
 
-function normalizePeers(specs?: readonly PeerOracleSpec[]): NormalizedPeer[] {
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+function normalizePeers(specs?: readonly PeerOracleSpec[], selfPkHex?: string | null): NormalizedPeer[] {
   if (!specs || specs.length === 0) return [];
   const out: NormalizedPeer[] = [];
-  const seen = new Set<string>();
+  const seenKeys = new Set<string>();
+  const seenOrigins = new Set<string>();
   for (const raw of specs) {
     const urlStr = typeof raw === "string" ? raw.trim() : raw.url.trim();
     if (!urlStr) continue;
-    let origin: string;
     let pubkeyHex = typeof raw === "string" ? undefined : raw.pubkeyHex?.trim().toLowerCase();
     const parsed = new URL(urlStr);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`peer oracle URL must be http(s): ${urlStr}`);
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))) {
+      throw new Error(`peer oracle URL must use https (http allowed on loopback only): ${urlStr}`);
     }
     if (!pubkeyHex && parsed.hash.length > 1) {
       pubkeyHex = parsed.hash.slice(1).trim().toLowerCase();
     }
-    if (pubkeyHex !== undefined && !/^[0-9a-f]{64}$/.test(pubkeyHex)) {
-      throw new Error(`peer oracle pubkey must be 32-byte hex: ${pubkeyHex}`);
+    if (!pubkeyHex || !/^[0-9a-f]{64}$/.test(pubkeyHex)) {
+      throw new Error(`peer oracle must pin a 32-byte x-only pubkey (#<64-hex> or pubkeyHex): ${urlStr}`);
     }
-    origin = parsed.origin;
-    const dedupKey = `${origin}#${pubkeyHex ?? ""}`;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    out.push({ origin, ...(pubkeyHex ? { pubkeyHex } : {}) });
+    if (selfPkHex && pubkeyHex === selfPkHex.toLowerCase()) {
+      throw new Error(`peer oracle pubkey must not match local ORACLE_KEY: ${pubkeyHex}`);
+    }
+    if (seenKeys.has(pubkeyHex)) {
+      throw new Error(`duplicate peer oracle pubkey: ${pubkeyHex}`);
+    }
+    const origin = parsed.origin;
+    if (seenOrigins.has(origin)) {
+      throw new Error(`duplicate peer oracle origin: ${origin}`);
+    }
+    seenKeys.add(pubkeyHex);
+    seenOrigins.add(origin);
+    out.push({ origin, pubkeyHex });
   }
   return out;
 }
@@ -187,9 +218,11 @@ export async function createOracle(deps: OracleDeps) {
   if (!Number.isInteger(gridS) || gridS <= 0 || gridS % Number(FIX_GRID_S) !== 0) {
     throw new Error(`gridS must be a positive multiple of ${FIX_GRID_S}`);
   }
-  const peers = normalizePeers(deps.peerOracles);
+  const peers = normalizePeers(deps.peerOracles, oraclePkHex);
+  const peerAdoptDelayS = peers.length > 0 ? Math.max(0, Math.floor(deps.peerAdoptDelayS ?? 0)) : 0;
   const peerWaitS = peers.length > 0 ? Math.max(0, Math.floor(deps.peerWaitS ?? 15)) : 0;
   const peerTimeoutMs = Math.max(250, Math.floor(deps.peerTimeoutMs ?? 4_000));
+  const equivocationAlerts = new Map<number, EquivocationAlert>();
 
   function requireAdmin(req: http.IncomingMessage) {
     if (!deps.adminToken) throw new HttpError(404, "disabled");
@@ -211,6 +244,7 @@ export async function createOracle(deps: OracleDeps) {
       samples: store.sampleCount(),
       latest: store.latestSample(),
       peerCount: peers.length,
+      equivocationAlerts: [...equivocationAlerts.values()],
     };
   }
 
@@ -350,17 +384,63 @@ export async function createOracle(deps: OracleDeps) {
       let finalized = 0;
       for (const expiryN of ordered) {
         if (store.getFixing(expiryN)) continue;
-        let adopted = false;
-        for (const peer of peers) {
-          const raw = await fetchPeerJson(`${peer.origin}/api/fixing?expiry=${expiryN}`);
-          if (!raw) continue;
-          const verified = parseOracleFixing(raw, peer.pubkeyHex);
-          if (!verified) continue;
-          if (verified.expiry !== expiryN) continue;
-          if (verified.cents <= 0n || verified.cents > PRICE_MAX) continue;
-          if (verified.time < expiryN || verified.time > expiryN + lagS) continue;
-          if (verified.oraclePkHex === oraclePkHex) continue;
-          // Store the verified genuine DIA sample locally too, then co-sign exact (cents, time).
+        if (equivocationAlerts.has(expiryN)) continue;
+
+        // Fetch EVERY pinned peer in parallel so conflicting fixings are always detected before co-signing.
+        const responses = await Promise.all(
+          peers.map(async (peer) => {
+            const raw = await fetchPeerJson(`${peer.origin}/api/fixing?expiry=${expiryN}`);
+            if (!raw) return null;
+            const verified = parseOracleFixing(raw, peer.pubkeyHex);
+            if (!verified) return null;
+            if (verified.expiry !== expiryN) return null;
+            if (verified.cents <= 0n || verified.cents > PRICE_MAX) return null;
+            if (verified.time < expiryN || verified.time > expiryN + lagS) return null;
+            if (verified.oraclePkHex === oraclePkHex) return null;
+            return verified;
+          }),
+        );
+
+        const validFixings = responses.filter((f): f is NonNullable<typeof f> => f != null);
+        if (validFixings.length > 0) {
+          const printKeyOf = (f: (typeof validFixings)[number]) =>
+            `${f.cents}:${f.time}:${f.price}:${f.nonce}:${f.intentExpiry}:${bytesToHex(f.sig)}`;
+          const byPrint = new Map<string, (typeof validFixings)[number][]>();
+          for (const f of validFixings) {
+            const k = printKeyOf(f);
+            const list = byPrint.get(k);
+            if (list) list.push(f);
+            else byPrint.set(k, [f]);
+          }
+
+          if (byPrint.size > 1) {
+            const alert: EquivocationAlert = {
+              expiry: expiryN,
+              detectedAt: current,
+              peers: validFixings.map((f) => ({
+                oraclePk: f.oraclePkHex,
+                cents: f.cents.toString(),
+                time: f.time,
+              })),
+            };
+            equivocationAlerts.set(expiryN, alert);
+            console.error(
+              `ORACLE EQUIVOCATION DETECTED expiry=${expiryN}: ${JSON.stringify(alert.peers)} — refusing to co-sign`,
+            );
+            deps.onEquivocationAlert?.(alert);
+            continue;
+          }
+
+          const verified = validFixings[0]!;
+          const agreeingCount = validFixings.length;
+          // Fast-path when >=2 distinct peers already agree (or all configured peers responded);
+          // otherwise honor staggered `peerAdoptDelayS` so a compromised primary cannot split B and C simultaneously.
+          const canAdoptSingle =
+            agreeingCount >= 2
+            || agreeingCount === peers.length
+            || current >= expiryN + lagS + peerAdoptDelayS;
+          if (!canAdoptSingle) continue;
+
           store.insertSample({
             price: verified.cents.toString(),
             time: verified.time,
@@ -378,10 +458,10 @@ export async function createOracle(deps: OracleDeps) {
           })) {
             finalized += 1;
           }
-          adopted = true;
-          break;
+          continue;
         }
-        if (!adopted && isLocalFallbackReady(expiryN, current)) {
+
+        if (isLocalFallbackReady(expiryN, current)) {
           const chosen = store.chooseStrictSample(expiryN, lagS);
           if (chosen && chosen.raw && chosen.sig && chosen.nonce && typeof chosen.intentExpiry === "number") {
             if (signAndStoreFixing(expiryN, {
@@ -497,6 +577,9 @@ export async function createOracle(deps: OracleDeps) {
 
     const existing = store.getFixing(expiryN);
     if (existing) return formatFixing(existing);
+    if (equivocationAlerts.has(expiryN)) {
+      throw new HttpError(409, "peer equivocation detected");
+    }
 
     if (!isWindowSettled(expiryN, current)) {
       throw new HttpError(425, "waiting for close print");

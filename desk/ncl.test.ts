@@ -624,3 +624,189 @@ test("NCL REST API (/v1/ncl/*) + NclDeskRunner end-to-end: admin register, previ
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("NCL hardening: fail-closed live verifier, paused-series exit refusal, separated renewal batches with per-leg fallback and urgent alerts", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lending-ncl-hardening-"));
+  const nowSec = 1_800_000_000;
+  const expiry = BigInt(nowSec + 90 * 86_400);
+  const catalog = await openNclCatalog(dir);
+  const genVault = bindNclGenesisVault({
+    publisherPk: PUBLISHER_PK,
+    serverKey: SERVER_KEY,
+    emulatorKey: EMULATOR_KEY,
+    hrp: "tark",
+  });
+
+  const adminBody = {
+    strike1: "2500000",
+    strike2: "0",
+    expiry: Number(expiry),
+    genesis_txid: GENESIS_TXID,
+    placeholder_burn_txid: BURN_TXID,
+    genesis_vault_pk_script: bytesToHex(genVault.pkScript),
+    bind_txids: [BIND_TXID_0, BIND_TXID_1],
+    oracle_pk: bytesToHex(ORACLE_A),
+    oracle_b: bytesToHex(ORACLE_B),
+    oracle_c: bytesToHex(ORACLE_C),
+  };
+
+  try {
+    // 1. Fail-closed audit hook: missing verifySeriesLive MUST refuse registration with 503.
+    const unverifiedHandler = createNclApiHandler({
+      catalog,
+      mmId: "desk:test",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      fundingRate: 0.05,
+      financingSpreadBps: 50,
+      extrinsicSpreadBps: 200,
+      volOverride: 0.55,
+      minTenorS: 3_600,
+      limiter: new RfqLimiter({ maxPerClient: 60, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => false,
+      getOracle: () => ({ pubkey: bytesToHex(ORACLE_A), keyMismatch: false, spot: { cents: 5_000_000n, time: nowSec } }),
+      fetchSpot: async () => ({ cents: 5_000_000n, sources: ["mock"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => 50_000_000n,
+    });
+    const refused = await unverifiedHandler(makeReq("POST", "/v1/ncl/admin/series", { body: adminBody, isAdmin: true }));
+    assert.equal(refused?.status, 503);
+    assert.equal(catalog.listSeries().length, 0);
+
+    // 2. Register with live verifier, then pause series -> exit quote returns 409 AND runner skips exit fills.
+    const handler = createNclApiHandler({
+      catalog,
+      mmId: "desk:test",
+      network: "mutinynet",
+      hrp: "tark",
+      deskPkHex: DESK_PK_HEX,
+      deskScriptHex: DESK_SCRIPT_HEX,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      defaultBackupPkA: bytesToHex(BACKUP_A),
+      defaultBackupPkB: bytesToHex(BACKUP_B),
+      fundingRate: 0.05,
+      financingSpreadBps: 50,
+      extrinsicSpreadBps: 200,
+      volOverride: 0.55,
+      minTenorS: 3_600,
+      limiter: new RfqLimiter({ maxPerClient: 60, windowMs: 60_000 }),
+      now: () => nowSec,
+      isDraining: () => false,
+      getOracle: () => ({ pubkey: bytesToHex(ORACLE_A), keyMismatch: false, spot: { cents: 5_000_000n, time: nowSec } }),
+      fetchSpot: async () => ({ cents: 5_000_000n, sources: ["mock"] }),
+      fetchSurface: async () => [],
+      getDeskBtcFloatSats: async () => 50_000_000n,
+      verifySeriesLive: async () => ({ ok: true, errors: [] }),
+    });
+    const reg = await handler(makeReq("POST", "/v1/ncl/admin/series", { body: adminBody, isAdmin: true }));
+    assert.equal(reg?.status, 201);
+    const seriesId = String((reg!.body as { series_id: string }).series_id);
+
+    // Book an exit quote while active, then pause the series.
+    const exId = "71".repeat(32);
+    const exQuote = await handler(makeReq("POST", "/v1/ncl/exit/quote", {
+      body: { series_id: seriesId, mode: "cashless", btc_notional_sats: "100000", user_pk: USER_PK_HEX, quote_id: exId },
+    }));
+    assert.equal(exQuote?.status, 200);
+
+    catalog.setSeriesActive(seriesId, false);
+    const pausedExit = await handler(makeReq("POST", "/v1/ncl/exit/quote", {
+      body: { series_id: seriesId, mode: "cashless", btc_notional_sats: "100000", user_pk: USER_PK_HEX },
+    }));
+    assert.equal(pausedExit?.status, 409);
+
+    // 3. Re-activate series and verify renewal batching:
+    //    - 5 expiring vault coins (batch size 2 -> batches of [2, 2, 1]) + 2 expiring mint lanes (separate batch of [2])
+    //    - Inject failure on the 1st vault batch whenever a bad coin ("bad1") is present -> per-leg fallback rescues healthy sibling!
+    //    - Urgent alert fires for coins within urgentExpiryAlertS (6h).
+    catalog.setSeriesActive(seriesId, true);
+    const regSeries = catalog.getSeries(seriesId)!;
+    const vaultScript = hexToBytes(regSeries.vaultPkScriptHex);
+    const mintScript = hexToBytes(regSeries.mintPkScriptHex);
+
+    const badTxid = "f1".repeat(32);
+    const vaultCoins: NclIndexedCoin[] = [
+      { txid: badTxid, vout: 0, value: 100_000, outpointKey: `${badTxid}:0`, expiresAt: nowSec + 3_600, prevTx: fakePrevTx(vaultScript, 100_000n), assets: [] },
+      { txid: "e2".repeat(32), vout: 0, value: 100_000, outpointKey: `${"e2".repeat(32)}:0`, expiresAt: nowSec + 3_600, prevTx: fakePrevTx(vaultScript, 100_000n), assets: [] },
+      { txid: "e3".repeat(32), vout: 0, value: 100_000, outpointKey: `${"e3".repeat(32)}:0`, expiresAt: nowSec + 50_000, prevTx: fakePrevTx(vaultScript, 100_000n), assets: [] },
+      { txid: "e4".repeat(32), vout: 0, value: 100_000, outpointKey: `${"e4".repeat(32)}:0`, expiresAt: nowSec + 50_000, prevTx: fakePrevTx(vaultScript, 100_000n), assets: [] },
+      { txid: "e5".repeat(32), vout: 0, value: 100_000, outpointKey: `${"e5".repeat(32)}:0`, expiresAt: nowSec + 50_000, prevTx: fakePrevTx(vaultScript, 100_000n), assets: [] },
+    ];
+    const laneCoins: NclIndexedCoin[] = [
+      { txid: BIND_TXID_0, vout: 0, value: Number(NCL_CARRIER_SATS), outpointKey: `${BIND_TXID_0}:0`, expiresAt: nowSec + 7_200, prevTx: fakePrevTx(mintScript, NCL_CARRIER_SATS), assets: [{ assetId: regSeries.controlAssetId, amount: 1n }] },
+      { txid: BIND_TXID_1, vout: 0, value: Number(NCL_CARRIER_SATS), outpointKey: `${BIND_TXID_1}:0`, expiresAt: nowSec + 50_000, prevTx: fakePrevTx(mintScript, NCL_CARRIER_SATS), assets: [{ assetId: regSeries.controlAssetId, amount: 1n }] },
+    ];
+
+    const reboardCalls: { legCount: number; hasVault: boolean; hasMint: boolean }[] = [];
+    const urgentAlerts: unknown[] = [];
+
+    const runner = new NclDeskRunner({
+      catalog,
+      serverKey: SERVER_KEY,
+      emulatorKey: EMULATOR_KEY,
+      hrp: "tark",
+      deskPkScript: DESK_VTXO.pkScript,
+      cosignerPubkeyHex: bytesToHex(secp256k1.getPublicKey(DESK_KEY, true)),
+      checkpoint: CHECKPOINT,
+      renewalWindowS: 3 * 86_400,
+      maxReboardBatchSize: 2,
+      urgentExpiryAlertS: 6 * 3_600,
+      onUrgentExpiryAlert: (a) => urgentAlerts.push(a),
+      now: () => nowSec,
+      skipRunwayCheck: true,
+      listScriptCoins: async (sc) => {
+        if (sc === regSeries.vaultPkScriptHex) return vaultCoins;
+        if (sc === regSeries.mintPkScriptHex) return laneCoins;
+        return [];
+      },
+      listDeskCoins: async () => [],
+      toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode() }),
+      submitCovenantTx: async () => "00".repeat(32),
+      submitReboardIntent: async (proof) => {
+        const legScripts = [];
+        for (let o = 0; o < proof.emulatorEntries.length; o++) {
+          legScripts.push(bytesToHex(proof.proofTx.getOutput(o).script!));
+        }
+        const hasVault = legScripts.includes(regSeries.vaultPkScriptHex);
+        const hasMint = legScripts.includes(regSeries.mintPkScriptHex);
+        // Never mix vault and mint-lane legs in the same intent!
+        assert.equal(hasVault && hasMint, false, "vault and mint legs must never share a reboard intent");
+        assert.ok(proof.emulatorEntries.length <= 2, "must honor maxReboardBatchSize=2");
+
+        // Fail any intent containing badTxid (tests per-leg fallback rescuing sibling e2!).
+        let hasBad = false;
+        for (let i = 1; i < proof.proofTx.inputsLength; i++) {
+          const inpTxid = bytesToHex(proof.proofTx.getInput(i).txid ?? new Uint8Array(0));
+          if (inpTxid === badTxid) hasBad = true;
+        }
+        reboardCalls.push({ legCount: proof.emulatorEntries.length, hasVault, hasMint });
+        if (hasBad) throw new Error("simulated bad leg rejection");
+      },
+    });
+
+    const res = await runner.renewExpiringSeriesVtxos(nowSec);
+    // 4 healthy vault coins + 2 healthy mint lanes = 6 renewed (1 bad vault coin isolated and failed cleanly).
+    assert.equal(res.renewedCoins, 6);
+    // 2 vault coins (3600s) + 1 mint lane (7200s) <= 6h -> 3 urgent alerts emitted!
+    assert.equal(res.urgentAlerts, 3);
+    assert.equal(urgentAlerts.length, 3);
+    // Confirm vault batches ran before mint batch, with zero mixed batches!
+    assert.ok(reboardCalls.some((c) => c.hasVault && !c.hasMint));
+    assert.ok(reboardCalls.some((c) => c.hasMint && !c.hasVault));
+
+    // Also confirm paused series skips exit fills in runner.
+    catalog.setSeriesActive(seriesId, false);
+    assert.equal(await runner.fillFundedExitQuotes(nowSec), 0);
+  } finally {
+    catalog.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -20,7 +20,8 @@
     "test:vm": "cd contracts/go && go test -v ./...",
     "oracle": "node --experimental-strip-types oracle/main.ts",
     "desk": "node --experimental-strip-types --experimental-eventsource desk/main.ts",
-    "settle": "node --experimental-strip-types settle/main.ts"
+    "settle": "node --experimental-strip-types settle/main.ts",
+    "ncl:keeper": "node --experimental-strip-types scripts/ncl-keeper.ts"
   },
   "dependencies": {
     "@arkade-os/sdk": "0.5.13",

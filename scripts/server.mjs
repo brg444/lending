@@ -469,6 +469,7 @@ async function oracleUp(key) {
     ORACLE_KEY: key.oracleKey,
     ORACLE_ADMIN: key.admin,
     ...(process.env.PEER_ORACLE_URLS?.trim() ? { PEER_ORACLE_URLS: process.env.PEER_ORACLE_URLS.trim() } : {}),
+    ...(process.env.PEER_ADOPT_DELAY_S?.trim() ? { PEER_ADOPT_DELAY_S: process.env.PEER_ADOPT_DELAY_S.trim() } : {}),
     ...(process.env.PEER_WAIT_S?.trim() ? { PEER_WAIT_S: process.env.PEER_WAIT_S.trim() } : {}),
     SAMPLE_MS: process.env.SAMPLE_MS?.trim() || "20000",
     DATA_DIR: path.join(home, "oracle"),
@@ -520,6 +521,7 @@ async function deskUp(key, oraclePubkey) {
     "NCL_ENABLED",
     "NCL_USD_ASSET_ID",
     "NCL_USD_DECIMALS",
+    "NCL_RENEWAL_WINDOW_S",
     "BACKUP_A_PUBKEY",
     "BACKUP_B_PUBKEY",
   ]) {

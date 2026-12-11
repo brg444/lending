@@ -521,3 +521,177 @@ test("peer-fixing quorum rejects forged DIA signatures, enforces anti-equivocati
   }
 });
 
+/** Two real DIA Lasernet BTC/USD prints inside the SAME 60-second fixing window (expiry = 1796973600). */
+const SAME_WINDOW_X: DiaIntent = {
+  price: 46785107330454844866560n,
+  time: 1796973614,
+  nonce: 1796887213182122550n,
+  intentExpiry: 1796977214,
+  sig: Buffer.from("520c868444c8c14db992d9594ec08a85e1a619a3e4f63b6c48b18d3edb4b808f611773f199f5c3ba8e9aed1326ff1a18270ca11e5f3a575254acacdd3e3b2389", "hex"),
+};
+const SAME_WINDOW_Y: DiaIntent = {
+  price: 46803608582729806905344n,
+  time: 1796973639,
+  nonce: 1796887213182122551n,
+  intentExpiry: 1796977239,
+  sig: Buffer.from("e934e45b092da2aca3efee866c465206493296851cc2afbe2e553df7cd6d64d2128f073b31a423eb5eb29d7456283fc87265cc13c12207b65444a143e4e702a1", "hex"),
+};
+
+test("peer config rejects unpinned peers, non-loopback HTTP, self-key, and duplicate peer pubkeys", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-peer-cfg-"));
+  const key = secret(41);
+  const pkSelf = bytesToHex(schnorr.getPublicKey(key));
+  const pkOther = bytesToHex(schnorr.getPublicKey(secret(42)));
+  try {
+    await assert.rejects(
+      () => createOracle({ dataDir: dir, oracleKey: key, finalizeEveryMs: 0, peerOracles: ["https://oracle.example.com"] }),
+      /must pin a 32-byte x-only pubkey/,
+    );
+    await assert.rejects(
+      () => createOracle({ dataDir: dir, oracleKey: key, finalizeEveryMs: 0, peerOracles: [`http://oracle.example.com#${pkOther}`] }),
+      /must use https/,
+    );
+    await assert.rejects(
+      () => createOracle({ dataDir: dir, oracleKey: key, finalizeEveryMs: 0, peerOracles: [`https://oracle.example.com#${pkSelf}`] }),
+      /must not match local ORACLE_KEY/,
+    );
+    await assert.rejects(
+      () => createOracle({
+        dataDir: dir,
+        oracleKey: key,
+        finalizeEveryMs: 0,
+        peerOracles: [`https://o1.example.com#${pkOther}`, `https://o2.example.com#${pkOther}`],
+      }),
+      /duplicate peer oracle pubkey/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("split-view attack: equivocating primary serving X to B and Y to C is detected by C and never forms a second quorum", async () => {
+  assert.equal(intentSigned(SAME_WINDOW_X), true);
+  assert.equal(intentSigned(SAME_WINDOW_Y), true);
+  const expiry = 1_796_973_600;
+  const dirB = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-split-b-"));
+  const dirC = await mkdtemp(path.join(tmpdir(), "sovereign-oracle-split-c-"));
+  const keyA = secret(51);
+  const keyB = secret(52);
+  const keyC = secret(53);
+  const pkA = bytesToHex(schnorr.getPublicKey(keyA));
+  const pkB = bytesToHex(schnorr.getPublicKey(keyB));
+  const pkC = bytesToHex(schnorr.getPublicKey(keyC));
+
+  const signedPayload = (intent: DiaIntent) => {
+    const cents = centsOf(intent.price);
+    const digest = btcUsdFixDigest({ expiry: BigInt(expiry), cents, time: BigInt(intent.time) });
+    return {
+      expiry,
+      price: cents.toString(),
+      time: intent.time,
+      raw: intent.price.toString(),
+      nonce: intent.nonce.toString(),
+      intentExpiry: intent.intentExpiry,
+      sig: bytesToHex(intent.sig),
+      oracleSig: bytesToHex(schnorr.sign(digest, keyA)),
+      oraclePk: pkA,
+    };
+  };
+  const payloadX = signedPayload(SAME_WINDOW_X);
+  const payloadY = signedPayload(SAME_WINDOW_Y);
+
+  // Compromised primary A serves X to one endpoint and Y to another (split-view equivocation!).
+  const makeEvilEndpoint = (payload: ReturnType<typeof signedPayload>) =>
+    http.createServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://evil-a");
+      if (u.pathname === "/api/status") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ fixings: [{ expiry, price: payload.price, time: payload.time }] }));
+        return;
+      }
+      if (u.pathname === "/api/fixing") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+  const evilAForB = makeEvilEndpoint(payloadX);
+  const evilAForC = makeEvilEndpoint(payloadY);
+  await Promise.all([
+    new Promise<void>((r) => evilAForB.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => evilAForC.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const urlAForB = `http://127.0.0.1:${(evilAForB.address() as { port: number }).port}`;
+  const urlAForC = `http://127.0.0.1:${(evilAForC.address() as { port: number }).port}`;
+
+  // Staggered topology: B adopts immediately (delay 0s, wait 15s); C waits 10s before single-peer adoption (wait 45s).
+  let clock = expiry + 65; // 5s past close window -> inside C's 10s peerAdoptDelayS!
+  const alertsC: unknown[] = [];
+
+  // Start B first so we know its URL, then wire C pointing to [evilAForC, B].
+  const oracleB = await createOracle({
+    dataDir: dirB,
+    oracleKey: keyB,
+    finalizeEveryMs: 0,
+    peerOracles: [{ url: urlAForB, pubkeyHex: pkA }],
+    peerAdoptDelayS: 0,
+    peerWaitS: 15,
+    now: () => clock,
+  });
+  const oracleC = await createOracle({
+    dataDir: dirC,
+    oracleKey: keyC,
+    finalizeEveryMs: 0,
+    peerOracles: [
+      { url: urlAForC, pubkeyHex: pkA },
+      { url: oracleB.url, pubkeyHex: pkB },
+    ],
+    peerAdoptDelayS: 10,
+    peerWaitS: 45,
+    onEquivocationAlert: (alert) => alertsC.push(alert),
+    now: () => clock,
+  });
+
+  try {
+    // 1. Even if C queries A BEFORE B has finalized (simultaneous race), C waits due to peerAdoptDelayS=10!
+    assert.equal(await oracleC.syncPeerFixings(), 0);
+    assert.equal((await call(oracleC.url, `/api/fixing?expiry=${expiry}`)).status, 425);
+
+    // 2. B adopts X from A -> {A, B} quorum on X forms.
+    assert.equal(await oracleB.syncPeerFixings(), 1);
+    const fixB = await call(oracleB.url, `/api/fixing?expiry=${expiry}`);
+    assert.equal(fixB.status, 200);
+    assert.equal(fixB.json.price, centsOf(SAME_WINDOW_X.price).toString());
+
+    // 3. C now queries BOTH A (returns Y) and B (returns X) -> detects conflict, refuses to sign Y, alerts!
+    clock = expiry + 60 + FIXING_GRACE_S + 60; // even past peerAdoptDelayS AND peerWaitS!
+    assert.equal(await oracleC.syncPeerFixings(), 0);
+    assert.equal(alertsC.length, 1);
+    const statusC = await call(oracleC.url, "/api/status");
+    assert.equal((statusC.json.equivocationAlerts as unknown[]).length, 1);
+    assert.equal((await call(oracleC.url, `/api/fixing?expiry=${expiry}`)).status, 409);
+
+    // 4. Confirm ONLY {A, B} on X exists; NO quorum exists for Y!
+    const qX = selectNclQuorumFixing(
+      [parseOracleFixing(payloadX, pkA), parseOracleFixing(fixB.json, pkB), null],
+      [pkA, pkB, pkC],
+    );
+    assert.ok(qX);
+    assert.equal(qX.fixing.cents, centsOf(SAME_WINDOW_X.price));
+    const qY = selectNclQuorumFixing(
+      [parseOracleFixing(payloadY, pkA), parseOracleFixing(fixB.json, pkB), null],
+      [pkA, pkB, pkC],
+    );
+    assert.equal(qY, null, "no second quorum on Y can exist!");
+  } finally {
+    await oracleB.close();
+    await oracleC.close();
+    await new Promise<void>((r) => evilAForB.close(() => r()));
+    await new Promise<void>((r) => evilAForC.close(() => r()));
+    await rm(dirB, { recursive: true, force: true });
+    await rm(dirC, { recursive: true, force: true });
+  }
+});
+
