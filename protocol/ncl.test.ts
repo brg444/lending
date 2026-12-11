@@ -717,12 +717,13 @@ describe("NCL V1 strict genesis audit (C1), live bind signing (M5), renewal (H3)
     const builtExitCancel = buildNclExitCancel({ exitIntent, intentCoin: exitCoin, auto: true, checkpoint });
     assert.equal(builtExitCancel.arkTx.getOutput(0)?.amount, NCL_CARRIER_SATS + 5_000n);
 
-    // H3: Executor templates, delegations, flattened AssetId artifact, and direct v2 reboard proof!
-    const flatVault = nclExecutorArtifact(NCL_VAULT_V1_ARTIFACT) as { constructorInputs: { name: string }[] };
-    assert.ok(flatVault.constructorInputs.some((c) => c.name === "longAsset.txid"));
-    assert.ok(flatVault.constructorInputs.some((c) => c.name === "shortAsset.gidx"));
-    const flatMint = nclExecutorArtifact(NCL_MINT_V1_ARTIFACT) as { constructorInputs: { name: string }[] };
-    assert.ok(flatMint.constructorInputs.some((c) => c.name === "vaultScript.program"));
+    // H3: Executor templates, delegations, raw v0.0.8 artifact pass-through, and direct v2 reboard proof!
+    const execVault = nclExecutorArtifact(NCL_VAULT_V1_ARTIFACT) as { constructorInputs: { name: string; type: string }[] };
+    assert.ok(execVault.constructorInputs.some((c) => c.name === "longAsset" && c.type === "AssetId"));
+    assert.ok(execVault.constructorInputs.some((c) => c.name === "shortAsset" && c.type === "AssetId"));
+    const execMint = nclExecutorArtifact(NCL_MINT_V1_ARTIFACT) as { constructorInputs: { name: string; type: string }[] };
+    assert.ok(execMint.constructorInputs.some((c) => c.name === "controlAsset" && c.type === "AssetId"));
+    assert.ok(execMint.constructorInputs.some((c) => c.name === "vaultScript" && c.type === "ScriptPubKey"));
 
     assert.equal(reboardNclVaultTemplate("art-v").type, "proof");
     assert.equal(reboardNclMintTemplate("art-m").type, "proof");

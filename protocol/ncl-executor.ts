@@ -15,28 +15,11 @@ import type { BoundNclExitIntent, BoundNclOpenIntent, BoundNclSeries } from "./n
 const { AssetGroup, AssetId, AssetInput, AssetOutput, Packet } = asset;
 
 /**
- * Flatten composite `ScriptPubKey` and `AssetId` constructor inputs into primitives for `executord`.
+ * Pass through raw `arkade.ContractArtifact` for `executord v0.0.8+` (which natively supports
+ * composite `ScriptPubKey` and `AssetId` constructor inputs and rejects pre-flattened renames).
  */
 export function nclExecutorArtifact(artifact: arkade.ContractArtifact): Record<string, unknown> {
-  const raw = artifact as unknown as { constructorInputs?: { name: string; type: string }[] };
-  return {
-    ...raw,
-    constructorInputs: (raw.constructorInputs ?? []).flatMap((input) => {
-      if (input.type === "ScriptPubKey") {
-        return [
-          { name: `${input.name}.program`, type: "bytes32" },
-          { name: `${input.name}.version`, type: "int" },
-        ];
-      }
-      if (input.type === "AssetId") {
-        return [
-          { name: `${input.name}.txid`, type: "bytes32" },
-          { name: `${input.name}.gidx`, type: "int" },
-        ];
-      }
-      return [input];
-    }),
-  };
+  return artifact as unknown as Record<string, unknown>;
 }
 
 export function reboardNclVaultTemplate(artifactId: string, renewalWindowSeconds = 86_400n) {
@@ -164,7 +147,7 @@ export function reboardNclMintTemplate(artifactId: string, renewalWindowSeconds 
         name: "renewed",
         value: { from: "mint" },
         locking: { from: "mint" },
-        assets: { from: "mint" },
+        assets: [{ from: "mint" }],
       },
     ],
     packets: { unmatched: "drop" },
@@ -254,7 +237,7 @@ export function cancelNclOpenIntentTemplate(artifactId: string) {
         index: 0,
         value: { from: "intent" },
         locking: "5120<user_program>",
-        assets: { from: "intent" },
+        assets: [{ from: "intent" }],
       },
     ],
     packets: { output_index: 1 },
@@ -319,7 +302,7 @@ export function cancelNclExitIntentTemplate(artifactId: string) {
         index: 0,
         value: { from: "intent" },
         locking: "5120<user_program>",
-        assets: { from: "intent" },
+        assets: [{ from: "intent" }],
       },
     ],
     packets: { output_index: 1 },
