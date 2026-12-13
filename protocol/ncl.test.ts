@@ -763,3 +763,16 @@ describe("NCL V1 strict genesis audit (C1), live bind signing (M5), renewal (H3)
     assert.equal(proofAssets?.groups[0]!.outputs[0]!.vout, 1);
   });
 });
+
+it("V1 quote ranking honors exact issuance, Long asset and payout pins", () => {
+  const genesisTxid = "aa".repeat(32);
+  const longAssetId = genesisTxid + "0001";
+  const target = { seriesId: "v1", loanAmountCents: 100n, nowSec: 1, genesisTxid, longAssetId, expectedPayoutAmount: 500n };
+  const quote = { seriesId: "v1", loanAmountCents: 100n, quoteId: "matching", mmId: "desk", btcNotionalSats: 30_000n,
+    genesisTxid, longAssetId, payoutAmount: 500n, validUntil: 2 };
+  const lower = { ...quote, quoteId: "cheaper", btcNotionalSats: 20_000n };
+  assert.deepEqual(rankNclOpenQuotes([
+    { ...lower, genesisTxid: "bb".repeat(32) }, { ...lower, longAssetId: genesisTxid + "0002" },
+    { ...lower, payoutAmount: 499n }, { ...lower, genesisTxid: undefined }, quote,
+  ], target), [quote]);
+});
