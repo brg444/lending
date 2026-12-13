@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@arkade-os/derivatives-pricing':
+        specifier: file:./vendor/arkade-os-derivatives-pricing-0.1.0.tgz
+        version: file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz
       '@arkade-os/sdk':
         specifier: 0.5.13
         version: 0.5.13(@arkade-os/compiler@0.1.0)
@@ -36,6 +39,10 @@ packages:
   '@arkade-os/compiler@0.1.0':
     resolution: {integrity: sha512-GNiltjTqAvIGclUSGbgIvb+OkpDY5c7hrml5WvhSH5oJv7zrytTVqvDmplOp+nrWpMpnl9rfQs2j/sAI902J3g==}
     engines: {node: '>=22.12.0'}
+
+  '@arkade-os/derivatives-pricing@file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz':
+    resolution: {integrity: sha512-Rkhh7MUhPcYr23O7hNNQXNisAfaYTNbh/YSQc8OIeIaVKE9X25qqxN04XFlmM3evTHEE0uIgPd4LaZBOKS+Maw==, tarball: file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz}
+    version: 0.1.0
 
   '@arkade-os/sdk@0.5.13':
     resolution: {integrity: sha512-BoSXlYLxg8G2hdl93LoKFToeVPn3A+qLTOWsI/0i6J6H1htF9jcFm19tBvFzsn5wVhl41Qy8Y7P12wnqiPE/fQ==}
@@ -195,6 +202,8 @@ packages:
 snapshots:
 
   '@arkade-os/compiler@0.1.0': {}
+
+  '@arkade-os/derivatives-pricing@file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz': {}
 
   '@arkade-os/sdk@0.5.13(@arkade-os/compiler@0.1.0)':
     dependencies:

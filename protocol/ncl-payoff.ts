@@ -1,3 +1,4 @@
+import { seriesLongPayoff, seriesShortPayoff, seriesMaturitySplit } from "@arkade-os/derivatives-pricing";
 import { DUST_SATS, PRICE_MAX, Q_MAX } from "./constants.ts";
 
 export const SATS_PER_BTC = 100_000_000n;
@@ -29,15 +30,6 @@ export function validateNclSeriesParams(input: NclSeriesPayoffParams): void {
   }
 }
 
-function validatePayoffInputs(price: bigint, qty: bigint): void {
-  if (price <= 0n || price > PRICE_MAX) {
-    throw new Error(`settlement price out of range: ${price}`);
-  }
-  if (qty <= 0n || qty > Q_MAX) {
-    throw new Error(`token quantity out of range: ${qty}`);
-  }
-}
-
 /**
  * Exact BigInt mirror of `NclPayoffs.longPayoff` in `contracts/ncl_payoffs.ark`.
  * 1 Long token unit = 1 satoshi of BTC notional (100,000,000 units = 1 BTC).
@@ -49,17 +41,7 @@ export function nclLongPayoff(input: {
   qty: bigint;
 }): bigint {
   validateNclSeriesParams(input);
-  validatePayoffInputs(input.price, input.qty);
-  const { price: st, strike1, strike2, qty: q } = input;
-  let pay = 0n;
-  if (st > strike1) {
-    const capped = strike2 > 0n && st > strike2 ? strike2 : st;
-    pay = (q * (capped - strike1)) / st;
-  }
-  if (pay < 0n || pay > q) {
-    throw new Error(`long payoff out of bounds: ${pay}`);
-  }
-  return pay;
+  return seriesLongPayoff({ ...input, kind: 0 });
 }
 
 /**
@@ -76,20 +58,7 @@ export function nclShortPayoff(input: {
   qty: bigint;
 }): bigint {
   validateNclSeriesParams(input);
-  validatePayoffInputs(input.price, input.qty);
-  const { price: st, strike1, strike2, qty: q } = input;
-  let pay = q;
-  if (st > strike1) {
-    if (strike2 === 0n || st <= strike2) {
-      pay = (q * strike1) / st;
-    } else {
-      pay = (q * (st - strike2 + strike1)) / st;
-    }
-  }
-  if (pay < 0n || pay > q) {
-    throw new Error(`short payoff out of bounds: ${pay}`);
-  }
-  return pay;
+  return seriesShortPayoff({ ...input, kind: 0 });
 }
 
 export type NclMaturitySplit = {
@@ -106,13 +75,8 @@ export function nclMaturitySplit(input: {
   strike2: bigint;
   qty: bigint;
 }): NclMaturitySplit {
-  const longSats = nclLongPayoff(input);
-  const shortSats = nclShortPayoff(input);
-  const roundingDustSats = input.qty - longSats - shortSats;
-  if (roundingDustSats < 0n) {
-    throw new Error(`solvency invariant violated: long(${longSats}) + short(${shortSats}) > qty(${input.qty})`);
-  }
-  return { longSats, shortSats, roundingDustSats };
+  validateNclSeriesParams(input);
+  return seriesMaturitySplit({ ...input, kind: 0 });
 }
 
 export type NclLoanTermsSummary = {

@@ -7,6 +7,7 @@ FROM node:22-alpine
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml ./
+COPY vendor/ ./vendor/
 RUN CI=1 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm install --frozen-lockfile
 COPY . .
 ENV LENDING_DATA_DIR=/data PORT=4180
