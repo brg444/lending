@@ -2,7 +2,7 @@
  * Live Mutinynet Short-Expiry 3-Oracle Lifecycle E2E Test:
  *   1. Safety gate: strictly Mutinynet (`ark.getInfo().network === "mutinynet"`).
  *   2. Spins up 3 real in-process DIA oracles (A primary, B peer=[A,C], C peer=[A,B] staggered).
- *   3. Publishes a real 1-lane short-expiry NCL series (next 300s boundary >= now + 90s).
+ *   3. Publishes a real 1-lane short-expiry NCL series (next 300s boundary >= now + 600s).
  *   4. Exercises expired NclOpenIntentV1 cancel/refund (`cancelCltv` with lockTime + sequence) live!
  *   5. Exercises atomic open (`NclOpenIntentV1.finalize`) creating live Vault + Mint lane + Long/Short tokens.
  *   6. Boots an in-process desk API + `NclDeskRunner` with read/write admin token split, exercises separated
@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
+  arkade,
   ArkAddress,
   asset,
   CSVMultisigTapscript,
@@ -39,7 +40,9 @@ import {
   Transaction,
   Wallet,
 } from "@arkade-os/sdk";
-import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
+import { nclRenewals } from "../protocol/ncl-renewal.ts";
+import { openSqliteStorage } from "../protocol/sqlite-storage.ts";
+import { schnorr } from "@noble/curves/secp256k1.js";
 import { base64 } from "@scure/base";
 
 import type { AdminRole } from "../desk/api.ts";
@@ -315,14 +318,14 @@ async function main() {
     console.log(`[2] 3 real DIA peer-quorum oracles running (${urlA}, ${urlB}, ${urlC})`);
 
     // -----------------------------------------------------------------------
-    // 3. Publish short-expiry 1-lane series (matures at next 300s mark >= now + 90s)
+    // 3. Publish short-expiry 1-lane series (matures at next 300s mark >= now + 600s)
     // -----------------------------------------------------------------------
     const dia = await fetchPinnedIntent();
     const liveSpotCents = centsOf(dia.price);
     const strike1 = BigInt(Math.round((Number(liveSpotCents) * 0.5) / 10_000) * 10_000);
     const strike2 = 0n;
     const now0 = Math.floor(Date.now() / 1000);
-    const expiry = BigInt(Math.ceil((now0 + 90) / 300) * 300);
+    const expiry = BigInt(Math.ceil((now0 + 600) / 300) * 300);
     const backupPkA = xOnly(emulatorKey);
     const backupPkB = schnorr.getPublicKey(randomBytes(32));
 
@@ -584,14 +587,16 @@ async function main() {
       acceptingOpens: true,
       createdAt: now0,
     });
-    const submittedIntents: unknown[] = [];
+    const renewals = nclRenewals(
+      await arkade.Arkade.connect({ arkade: ark, emulator, indexer, network: networks.mutinynet }),
+      (await openSqliteStorage(path.join(rootDir, "renewals"))).intentRepository,
+    );
     const runner = new NclDeskRunner({
       catalog,
       serverKey,
       emulatorKey,
       hrp: networks.mutinynet.hrp,
       deskPkScript: desk.pkScript,
-      cosignerPubkeyHex: bytesToHex(secp256k1.getPublicKey(deskPriv, true)),
       checkpoint,
       renewalWindowS: 30 * 86_400, // force immediate renewal eligibility for live vault + mint lane
       listScriptCoins: (sc) => listIndexedCoins(indexer, sc),
@@ -612,13 +617,8 @@ async function main() {
         );
         return finalizeCheckpoints(ark, submitted.signedArkTx, submitted.signedCheckpointTxs ?? []);
       },
-      submitReboardIntent: async (proof) => {
-        await emulator.submitIntent({
-          proof: base64.encode(proof.proofTx.toPSBT()),
-          message: proof.message,
-        });
-        submittedIntents.push(proof.message);
-      },
+      renew: renewals.renew,
+      reconcileRenewals: renewals.reconcile,
       fetchQuorumFixing: async (s) => {
         const expected: readonly [string, string, string] = [s.oraclePk, s.oracleB, s.oracleC];
         const res = await fetchNclQuorumFixing(oracleUrls, Number(s.expiry), expected, AbortSignal.timeout(8_000));
@@ -853,8 +853,7 @@ async function main() {
 
     const renewRes = await runner.renewExpiringSeriesVtxos(Math.floor(Date.now() / 1000));
     assert.equal(renewRes.renewedCoins, 2, `expected 2 renewed coins (vault + mint lane), got ${renewRes.renewedCoins}`);
-    assert.equal(submittedIntents.length, 2, "expected 2 separate reboard intents (1 vault + 1 mint lane)");
-    console.log(`  [OK] LIVE separated reboard intents ACCEPTED by emulator.mutinynet.arkade.sh (${renewRes.renewedCoins} legs: 1 vault + 1 mint lane)`);
+    console.log(`  [OK] LIVE verified replacement VTXOs (${renewRes.renewedCoins} legs: 1 vault + 1 mint lane)`);
 
     // Exercise preview + refusal quote events, then verify read-token admin endpoints and write-route 403s
     const previewRes = await adminPost("/v1/ncl/quote", {

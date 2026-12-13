@@ -23,17 +23,20 @@
  *   NCL_KEEPER_INTERVAL_MS    optional poll interval in ms (default 60000; 0 = single run & exit)
  */
 
-import { randomBytes } from "node:crypto";
+import { nclRenewals } from "../protocol/ncl-renewal.ts";
+import { PendingRenewal, requireVerified } from "../protocol/ncl-renewal.ts";
+import { openSqliteStorage } from "../protocol/sqlite-storage.ts";
+import path from "node:path";
 import os from "node:os";
 
 import {
+  arkade,
   CSVMultisigTapscript,
   RestArkProvider,
   RestEmulatorProvider,
   RestIndexerProvider,
   Transaction,
 } from "@arkade-os/sdk";
-import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { base64 } from "@scure/base";
 
 import {
@@ -46,7 +49,7 @@ import { createAlertWebhook } from "../protocol/alerts.ts";
 import { bytesToHex, hexToBytes, xOnly } from "../protocol/hex.ts";
 import { assertNetworkMatch, networkProfile } from "../protocol/network.ts";
 import { bindNclSeries } from "../protocol/ncl-contracts.ts";
-import { buildNclReboardProof, type NclReboardLeg } from "../protocol/ncl-executor.ts";
+import type { NclReboardLeg } from "../protocol/ncl-executor.ts";
 import { virtualTxsById } from "../protocol/virtual-txs.ts";
 
 type WireSeriesItem = {
@@ -91,6 +94,7 @@ async function main() {
     1,
     Math.floor(process.env.NCL_REBOARD_BATCH_SIZE?.trim() ? Number(process.env.NCL_REBOARD_BATCH_SIZE) : NCL_DEFAULT_REBOARD_BATCH_SIZE),
   );
+  if (!Number.isSafeInteger(batchSize) || batchSize > 16) throw Error("invalid keeper batch size");
   const urgentWindowS = Math.max(
     0,
     Math.floor(process.env.NCL_URGENT_ALERT_S?.trim() ? Number(process.env.NCL_URGENT_ALERT_S) : NCL_DEFAULT_URGENT_EXPIRY_ALERT_S),
@@ -109,8 +113,11 @@ async function main() {
   const emulatorKey = hexToBytes(emuInfo.signerPubkey);
   CSVMultisigTapscript.decode(hexToBytes(arkInfo.checkpointTapscript)); // validate tapscript sanity
 
-  // Keyless ephemeral cosigner key (zero custody authority — reboard is a permissionless covenant).
-  const cosignerPubkeyHex = bytesToHex(secp256k1.getPublicKey(randomBytes(32), true));
+  const client = await arkade.Arkade.connect({ arkade: ark, emulator, indexer, network: netProfile.network });
+  if (!client.emulatorKey || bytesToHex(client.emulatorKey) !== bytesToHex(emulatorKey)) throw Error("emulator pin mismatch");
+  const directory = path.join(process.env.DATA_DIR?.trim() || "data", "keeper-renewals");
+  const storage = await openSqliteStorage(directory, netProfile.id + ".sqlite");
+  const renewals = nclRenewals(client, storage.intentRepository);
   const cooldown = new Map<string, number>();
 
   async function listScriptCoins(pkScriptHex: string) {
@@ -141,20 +148,18 @@ async function main() {
       const batchLegs = legs.slice(i, i + batchSize);
       const batchKeys = keys.slice(i, i + batchSize);
       try {
-        const proof = buildNclReboardProof({ legs: batchLegs, cosignerPubkeyHex });
-        await emulator.submitIntent({ proof: base64.encode(proof.proofTx.toPSBT()), message: proof.message });
+        requireVerified(await renewals.renew(batchLegs), batchLegs.length);
         for (const k of batchKeys) cooldown.set(k, now + 300);
         renewed += batchLegs.length;
         console.log(`[ncl-keeper] renewed ${batchLegs.length} ${label} VTXO(s)`);
       } catch (err) {
-        if (batchLegs.length === 1) {
+        if (err instanceof PendingRenewal || batchLegs.length === 1) {
           console.error(`[ncl-keeper] ${label} renewal failed (${batchKeys[0]}):`, err instanceof Error ? err.message : err);
           continue;
         }
         for (let j = 0; j < batchLegs.length; j++) {
           try {
-            const single = buildNclReboardProof({ legs: [batchLegs[j]!], cosignerPubkeyHex });
-            await emulator.submitIntent({ proof: base64.encode(single.proofTx.toPSBT()), message: single.message });
+            requireVerified(await renewals.renew([batchLegs[j]!]), 1);
             cooldown.set(batchKeys[j]!, now + 300);
             renewed += 1;
           } catch (singleErr) {
@@ -170,6 +175,7 @@ async function main() {
   }
 
   async function runOnce(): Promise<void> {
+    await renewals.reconcile();
     const now = Math.floor(Date.now() / 1000);
     const res = await fetch(`${deskOrigin}/api/v1/ncl/series?include_expired=1`, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error(`GET /api/v1/ncl/series -> ${res.status}`);
@@ -302,9 +308,10 @@ async function main() {
   console.log(`[ncl-keeper] started (${netProfile.id}) desk=${deskOrigin} window=${renewalWindowS}s batch=${batchSize}`);
   await runOnce();
   if (intervalMs <= 0) return;
-  setInterval(() => {
-    void runOnce().catch((err) => console.error("[ncl-keeper] tick failed:", err instanceof Error ? err.message : err));
-  }, intervalMs);
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+    await runOnce().catch((err) => console.error("[ncl-keeper] tick failed:", err instanceof Error ? err.message : err));
+  }
 }
 
 void main().catch((err) => {

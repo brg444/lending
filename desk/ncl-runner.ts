@@ -9,10 +9,8 @@ import {
   bindNclOpenIntent,
   type BoundNclSeries,
 } from "../protocol/ncl-contracts.ts";
-import {
-  buildNclReboardProof,
-  type NclReboardLeg,
-} from "../protocol/ncl-executor.ts";
+import type { NclReboardLeg } from "../protocol/ncl-executor.ts";
+import { PendingRenewal, requireVerified, type RenewNcl } from "../protocol/ncl-renewal.ts";
 import { nclShortPayoff } from "../protocol/ncl-payoff.ts";
 import {
   buildNclAtomicOpen,
@@ -78,7 +76,6 @@ export type NclRunnerDeps = {
   emulatorKey: Uint8Array;
   hrp: string;
   deskPkScript: Uint8Array;
-  cosignerPubkeyHex: string;
   checkpoint: CSVMultisigTapscript.Type;
   /** Seconds before batch expiry to trigger renewal. Defaults to 3 days (`NCL_DEFAULT_RENEWAL_WINDOW_S`). */
   renewalWindowS?: number;
@@ -101,8 +98,9 @@ export type NclRunnerDeps = {
   toDeskSignedSpend: (coin: NclIndexedCoin) => SignedSpend & { expiresAt?: number };
   /** Submit a built covenant transaction (`emulator.signTx` + `ark.submitTx` + `ark.finalizeTx`) and return `arkTxid`. */
   submitCovenantTx: (built: Built) => Promise<string>;
-  /** Submit a BIP-322 v2 `register` renewal intent (`emulator.submitIntent`). */
-  submitReboardIntent: (built: ReturnType<typeof buildNclReboardProof>) => Promise<void>;
+  /** Only count a batch after both the commitment and the replacements are verified. */
+  renew: RenewNcl;
+  reconcileRenewals?: () => Promise<void>;
   /** Fetch a verified 2-of-3 oracle fixing quorum for a matured series (enables automated `redeemShort`). */
   fetchQuorumFixing?: (series: NclRegisteredSeries) => Promise<NclQuorumFixing | null>;
   /** Skip VTXO runway checks in offline unit tests only. */
@@ -218,7 +216,7 @@ function selectAssetCoins(
  *  1. Fills funded `NclOpenIntentV1` quotes atomically with free `NclMintV1` lanes (guarded by `NclLanePool`).
  *  2. Fills funded `NclExitIntentV1` quotes (cashless early settle & atomic USD early repayment).
  *  3. Burns matched Long + Short inventory back into pure BTC float via `NclVaultV1.burn()`.
- *  4. Renews expiring `NclMintV1` lanes and `NclVaultV1` coins via `buildNclReboardProof()`.
+ *  4. Renews expiring `NclMintV1` lanes and `NclVaultV1` coins through the SDK.
  */
 export class NclDeskRunner {
   private readonly deps: NclRunnerDeps;
@@ -1143,15 +1141,16 @@ export class NclDeskRunner {
       const batchLegs = legs.slice(i, i + batchSize);
       const batchKeys = keys.slice(i, i + batchSize);
       try {
-        const proof = buildNclReboardProof({
-          legs: batchLegs,
-          cosignerPubkeyHex: this.deps.cosignerPubkeyHex,
-        });
-        await this.deps.submitReboardIntent(proof);
+        requireVerified(await this.deps.renew(batchLegs), batchLegs.length);
         for (const k of batchKeys) this.noteRenewalSuccess(k, now);
         renewed += batchLegs.length;
         this.log(`ncl renewed ${batchLegs.length} ${label} VTXO(s)`);
       } catch (err) {
+        if (err instanceof PendingRenewal) {
+          for (const k of batchKeys) this.noteRenewalFailure(k, err.message, now);
+          this.log(`ncl ${label} pending: ${err.message}`);
+          continue;
+        }
         if (batchLegs.length === 1) {
           const msg = err instanceof Error ? err.message : String(err);
           this.noteRenewalFailure(batchKeys[0]!, msg, now);
@@ -1164,11 +1163,7 @@ export class NclDeskRunner {
         );
         for (let j = 0; j < batchLegs.length; j++) {
           try {
-            const single = buildNclReboardProof({
-              legs: [batchLegs[j]!],
-              cosignerPubkeyHex: this.deps.cosignerPubkeyHex,
-            });
-            await this.deps.submitReboardIntent(single);
+            requireVerified(await this.deps.renew([batchLegs[j]!]), 1);
             this.noteRenewalSuccess(batchKeys[j]!, now);
             renewed += 1;
           } catch (singleErr) {
@@ -1190,8 +1185,10 @@ export class NclDeskRunner {
    * automatic per-leg fallback so one bad leg or lane contention can never stall pooled collateral renewal.
    */
   async renewExpiringSeriesVtxos(now = this.nowSec()): Promise<{ renewedCoins: number; urgentAlerts: number }> {
+    await this.deps.reconcileRenewals?.();
     const renewalWindowS = this.deps.renewalWindowS ?? NCL_DEFAULT_RENEWAL_WINDOW_S;
-    const batchSize = Math.max(1, Math.floor(this.deps.maxReboardBatchSize ?? NCL_DEFAULT_REBOARD_BATCH_SIZE));
+    const batchSize = this.deps.maxReboardBatchSize ?? NCL_DEFAULT_REBOARD_BATCH_SIZE;
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 16) throw Error("invalid keeper batch size");
     const urgentWindowS = Math.max(0, Math.floor(this.deps.urgentExpiryAlertS ?? NCL_DEFAULT_URGENT_EXPIRY_ALERT_S));
     const allSeries = this.deps.catalog.listSeries();
     if (allSeries.length === 0) return { renewedCoins: 0, urgentAlerts: 0 };

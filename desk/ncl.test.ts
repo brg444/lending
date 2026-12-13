@@ -573,7 +573,6 @@ test("NCL REST API (/v1/ncl/*) + NclDeskRunner end-to-end: admin register, previ
       emulatorKey: EMULATOR_KEY,
       hrp: "tark",
       deskPkScript: DESK_VTXO.pkScript,
-      cosignerPubkeyHex: bytesToHex(secp256k1.getPublicKey(DESK_KEY, true)),
       checkpoint: CHECKPOINT,
       renewalWindowS: 86_400,
       now: () => clock,
@@ -590,8 +589,9 @@ test("NCL REST API (/v1/ncl/*) + NclDeskRunner end-to-end: admin register, previ
         submittedTxs.push(built.arkTx);
         return built.arkTx.id;
       },
-      submitReboardIntent: async (proof) => {
-        submittedReboards.push(proof.emulatorEntries.length);
+      renew: async (legs) => {
+        submittedReboards.push(legs.length);
+        return receipt(legs.length);
       },
     });
 
@@ -765,7 +765,6 @@ test("NCL hardening: fail-closed live verifier, paused-series exit refusal, sepa
       emulatorKey: EMULATOR_KEY,
       hrp: "tark",
       deskPkScript: DESK_VTXO.pkScript,
-      cosignerPubkeyHex: bytesToHex(secp256k1.getPublicKey(DESK_KEY, true)),
       checkpoint: CHECKPOINT,
       renewalWindowS: 3 * 86_400,
       maxReboardBatchSize: 2,
@@ -781,25 +780,19 @@ test("NCL hardening: fail-closed live verifier, paused-series exit refusal, sepa
       listDeskCoins: async () => [],
       toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode() }),
       submitCovenantTx: async () => "00".repeat(32),
-      submitReboardIntent: async (proof) => {
-        const legScripts = [];
-        for (let o = 0; o < proof.emulatorEntries.length; o++) {
-          legScripts.push(bytesToHex(proof.proofTx.getOutput(o).script!));
-        }
+      renew: async (legs) => {
+        const legScripts = legs.map(leg => bytesToHex(leg.script.pkScript));
         const hasVault = legScripts.includes(regSeries.vaultPkScriptHex);
         const hasMint = legScripts.includes(regSeries.mintPkScriptHex);
         // Never mix vault and mint-lane legs in the same intent!
         assert.equal(hasVault && hasMint, false, "vault and mint legs must never share a reboard intent");
-        assert.ok(proof.emulatorEntries.length <= 2, "must honor maxReboardBatchSize=2");
+        assert.ok(legs.length <= 2, "must honor maxReboardBatchSize=2");
 
         // Fail any intent containing badTxid (tests per-leg fallback rescuing sibling e2!).
-        let hasBad = false;
-        for (let i = 1; i < proof.proofTx.inputsLength; i++) {
-          const inpTxid = bytesToHex(proof.proofTx.getInput(i).txid ?? new Uint8Array(0));
-          if (inpTxid === badTxid) hasBad = true;
-        }
-        reboardCalls.push({ legCount: proof.emulatorEntries.length, hasVault, hasMint });
+        const hasBad = legs.some(leg => leg.coin.txid === badTxid);
+        reboardCalls.push({ legCount: legs.length, hasVault, hasMint });
         if (hasBad) throw new Error("simulated bad leg rejection");
+        return receipt(legs.length);
       },
     });
 
@@ -1069,7 +1062,6 @@ test("NCL exit quote replace_quote_id releases float reservation and rebalance b
       emulatorKey: EMULATOR_KEY,
       hrp: "tark",
       deskPkScript: DESK_VTXO.pkScript,
-      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
       checkpoint: CHECKPOINT,
       now: () => nowSec,
       listScriptCoins: async (scriptHex) =>
@@ -1114,7 +1106,7 @@ test("NCL exit quote replace_quote_id releases float reservation and rebalance b
         burnedTx = built;
         return "dd".repeat(32);
       },
-      submitReboardIntent: async () => {},
+      renew: async legs => receipt(legs.length),
     });
 
     const burned = await runner.rebalancePairedTokens();
@@ -1289,7 +1281,6 @@ test("NCL admin auth split, console proxy CORS policy, and accepting_opens pause
       emulatorKey: EMULATOR_KEY,
       hrp: "tark",
       deskPkScript: DESK_VTXO.pkScript,
-      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
       checkpoint: CHECKPOINT,
       renewalWindowS: 3 * 86_400,
       now: () => nowSec,
@@ -1330,8 +1321,9 @@ test("NCL admin auth split, console proxy CORS policy, and accepting_opens pause
       }],
       toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode(), expiresAt: coin.expiresAt }),
       submitCovenantTx: async () => "93".repeat(32),
-      submitReboardIntent: async (proof) => {
-        reboardedScripts.push(bytesToHex(proof.proofTx.getOutput(0).script!));
+      renew: async (legs) => {
+        reboardedScripts.push(bytesToHex(legs[0]!.script.pkScript));
+        return receipt(legs.length);
       },
     });
     assert.equal(await runner.fillFundedOpenQuotes(nowSec), 1);
@@ -1714,7 +1706,6 @@ test("NCL maturity runner: auto-merges fragmented vault, redeems Short via 2-of-
       emulatorKey: EMULATOR_KEY,
       hrp: "tark",
       deskPkScript: DESK_VTXO.pkScript,
-      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
       checkpoint: CHECKPOINT,
       now: () => nowSec,
       listScriptCoins: async (sc) => (sc === sAbove.vaultPkScriptHex ? vaultCoinsAbove : []),
@@ -1758,7 +1749,7 @@ test("NCL maturity runner: auto-merges fragmented vault, redeems Short via 2-of-
         }];
         return "d5".repeat(32);
       },
-      submitReboardIntent: async () => {},
+      renew: async legs => receipt(legs.length),
     });
 
     // 1. Before expiry + 60, manual trigger returns 409 and runner does nothing
@@ -2020,7 +2011,6 @@ test("NCL admin status, runner renewal failure telemetry, keeper heartbeat, and 
       emulatorKey: EMULATOR_KEY,
       hrp: "tark",
       deskPkScript: DESK_VTXO.pkScript,
-      cosignerPubkeyHex: bytesToHex(compressedPub(3)),
       checkpoint: CHECKPOINT,
       renewalWindowS: 3 * 86_400,
       urgentExpiryAlertS: 6 * 3_600,
@@ -2040,7 +2030,7 @@ test("NCL admin status, runner renewal failure telemetry, keeper heartbeat, and 
       listDeskCoins: async () => [],
       toDeskSignedSpend: (coin) => ({ coin, tapLeafScript: DESK_VTXO.forfeit(), tapTree: DESK_VTXO.encode() }),
       submitCovenantTx: async () => "00".repeat(32),
-      submitReboardIntent: async () => {
+      renew: async () => {
         throw new Error("emulator busy");
       },
     });
@@ -2242,7 +2232,6 @@ test("NCL pseudonymizes caller IPs in SQLite and enforces redemption backoff + o
       emulatorKey: EMULATOR_KEY,
       hrp: "tark",
       deskPkScript: DESK_VTXO.pkScript,
-      cosignerPubkeyHex: bytesToHex(compressedPub(99)),
       checkpoint: CHECKPOINT,
       skipRunwayCheck: true,
       quorumAlertDelayS: 120,
@@ -2260,7 +2249,7 @@ test("NCL pseudonymizes caller IPs in SQLite and enforces redemption backoff + o
         redeemSubmitCalls += 1;
         throw new Error("arkd unavailable");
       },
-      submitReboardIntent: async () => undefined,
+      renew: async legs => receipt(legs.length),
       fetchQuorumFixing: async () => {
         quorumCalls += 1;
         if (!quorumAvailable) return null;
@@ -2353,3 +2342,8 @@ test("NCL pseudonymizes caller IPs in SQLite and enforces redemption backoff + o
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+
+function receipt(count: number) {
+  return { commitmentTxid: "af".repeat(32), replacements: Array.from({ length: count }, (_, i) => "aa".repeat(32) + ":" + i) };
+}

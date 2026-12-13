@@ -1,3 +1,4 @@
+import { nclRenewals } from "../protocol/ncl-renewal.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import path from "node:path";
@@ -1313,6 +1314,9 @@ async function checkNclQuotingHealth(): Promise<void> {
   });
 }
 
+const renewals = nclCatalog
+  ? nclRenewals(client, (await openSqliteStorage(path.join(dataDir, "renewals"), netProfile.id + ".sqlite")).intentRepository)
+  : undefined;
 const nclRunner = nclCatalog
   ? new NclDeskRunner({
       catalog: nclCatalog,
@@ -1321,7 +1325,6 @@ const nclRunner = nclCatalog
       emulatorKey: client.emulatorKey!,
       hrp: netProfile.hrp,
       deskPkScript: deskScript.pkScript,
-      cosignerPubkeyHex: bytesToHex(await identity.compressedPublicKey()),
       checkpoint: client.checkpoint,
       renewalWindowS: nclRenewalWindowS,
       onUrgentExpiryAlert: (alert) => {
@@ -1383,12 +1386,8 @@ const nclRunner = nclCatalog
         }
         return txid;
       },
-      submitReboardIntent: async (proof) => {
-        await client.emulator!.submitIntent({
-          proof: base64.encode(proof.proofTx.toPSBT()),
-          message: proof.message,
-        });
-      },
+      renew: renewals!.renew,
+      reconcileRenewals: renewals!.reconcile,
       fetchQuorumFixing: async (series) => {
         const expected: readonly [string, string, string] = [series.oraclePk, series.oracleB, series.oracleC];
         const res = await fetchNclQuorumFixing(
