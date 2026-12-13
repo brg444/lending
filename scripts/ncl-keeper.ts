@@ -23,8 +23,7 @@
  *   NCL_KEEPER_INTERVAL_MS    optional poll interval in ms (default 60000; 0 = single run & exit)
  */
 
-import { nclRenewals } from "../protocol/ncl-renewal.ts";
-import { PendingRenewal, requireVerified } from "../protocol/ncl-renewal.ts";
+import { nclRenewals, PendingRenewal, requireVerified } from "../protocol/ncl-renewal.ts";
 import { openSqliteStorage } from "../protocol/sqlite-storage.ts";
 import path from "node:path";
 import os from "node:os";

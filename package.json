@@ -22,7 +22,7 @@
     "oracle": "node --experimental-strip-types oracle/main.ts",
     "desk": "node --experimental-strip-types --experimental-eventsource desk/main.ts",
     "settle": "node --experimental-strip-types settle/main.ts",
-    "ncl:keeper": "node --experimental-strip-types scripts/ncl-keeper.ts"
+    "ncl:keeper": "node --experimental-strip-types --experimental-eventsource scripts/ncl-keeper.ts"
   },
   "dependencies": {
     "@arkade-os/derivatives-pricing": "file:./vendor/arkade-os-derivatives-pricing-0.1.0.tgz",

@@ -146,8 +146,6 @@ Run `pnpm check:contracts` to verify all 7 compiled `.artifact.json` files match
 2. **Loan open:** Wallet fetches `GET /api/v1/ncl/series`, requests a preview then a firm `POST /api/v1/ncl/quote` (auto-selecting Rail B `usd` when the wallet's pinned USD asset matches `usd_asset_id`, or Rail A `btc` + verified Satora VHTLC on mainnet), locally audits the series and verifies the quote, and funds `NclOpenIntentV1`. `NclDeskRunner` leases a free mint lane and executes `buildNclAtomicOpen`.
 3. **Early repayment & rebalance:** Borrower requests `POST /api/v1/ncl/exit/quote` (`usd_repay` or `cashless`) and funds `NclExitIntentV1`. `NclDeskRunner` fills the exit and automatically burns matched Long + Short inventory (`rebalancePairedTokens`) back into pure Bitcoin float.
 4. **Permissionless VTXO renewal.** The desk and standalone keeper submit separate vault and mint batches through SDK 0.5.13. They count a renewal only after matching the original inputs and replacement VTXOs to the same commitment, checking script, value, assets and extended expiry. Nonzero renewal fees stop submission. Use one writer per SQLite store. Preserve the signed proofs under `renewals` or `keeper-renewals` across restarts. Unconfirmed registrations require acknowledged deletion before retry. If a selected round remains unresolved, inspect the original proof and Operator records before taking further action.
-
-To test locally, start an isolated arkd v0.9.27 regtest with the emulator and the Docker container named `arkd`. The test expects the Operator, emulator and Esplora on localhost ports 7070, 7073 and 13901. Run `NCL_LOCAL_REGTEST=1 pnpm test:renewal` with the matching Docker context. The test spends 10,330 regtest sats and checks both V1 replacements, including recovery after losing the finalization reply.
 5. **Maturity redemption:** Once `now >= expiry + 60s` and 2 of 3 oracles agree on one canonical DIA fixing:
    - Borrowers redeem their Long tokens from the wallet (`redeemAtMaturity`).
    - `NclDeskRunner.redeemMaturedShorts()` automatically merges fragmented vault VTXOs (`NclVaultV1.merge`, up to 4 merges per tick), redeems the desk's Short tokens into pure Bitcoin float, records every redemption in `ncl_redemptions`, and applies capped retry backoff (`30s..300s`) with operational alerts if quorum fails to form or redemption fails repeatedly.
@@ -267,10 +265,16 @@ All public routes are served by `scripts/server.mjs` with `cache-control: no-sto
 pnpm install
 pnpm typecheck          # TypeScript check (tsc --noEmit)
 pnpm check:contracts    # Verify all 7 compiled .artifact.json files match .ark sources
-pnpm test               # Full Node unit & integration suite (101 tests across protocol, oracle, desk)
+pnpm test               # Full Node unit & integration suite
 pnpm test:vm            # Go ark-lib / emulator VM parity tests (NCL V1 + V4)
 pnpm compile:contracts  # Recompile .ark sources to .artifact.json (only when intentionally updating contracts)
 ```
+
+The desk and wallet pin the same pricing archive from [derivatives commit 685ed00](https://github.com/brg444/arkade-derivatives/commit/685ed00070dcd8054a420e6fc336c5b46f24e4e6). To reproduce it, run `pnpm build` then `pnpm --filter @arkade-os/derivatives-pricing pack` in that checkout. Compare the SHA-256 digest with the file in `vendor/`. The desk keeps its own spreads and truncates repayment and cap amounts to whole cents. [Compatibility tests](protocol/ncl-compat.test.ts) pin the original V1 addresses, authorization digest and quotes.
+
+### Local renewal test
+
+To test locally, start an isolated arkd v0.9.27 regtest with the emulator and the Docker container named `arkd`. The test expects the Operator, emulator and Esplora on localhost ports 7070, 7073 and 13901. Run `NCL_LOCAL_REGTEST=1 pnpm test:renewal` with the matching Docker context. The test spends 10,330 regtest sats and checks both V1 replacements, including recovery after losing the finalization reply.
 
 ### Live Mutinynet Scripts
 
@@ -279,7 +283,7 @@ These scripts enforce `ark.getInfo().network === "mutinynet"` and refuse to run 
 ```bash
 # Full short-expiry 3-oracle lifecycle E2E (genesis, cancelCltv, atomic open, separated reboard,
 # read-token admin API verification, 3-oracle quorum convergence, automated runner Short redemption, cleanup)
-node --experimental-strip-types scripts/ncl-lifecycle-mutinynet-e2e.ts
+node --experimental-strip-types --experimental-eventsource scripts/ncl-lifecycle-mutinynet-e2e.ts
 
 # Seed the standardized 12-series Mutinynet grid (3 expiries × 2 Strike 1 × [uncapped, $80k cap])
 DESK_URL=https://lending-mutinynet-production.up.railway.app \

@@ -239,6 +239,8 @@ async function main() {
   const rootDir = await mkdtemp(path.join(tmpdir(), "ncl-lifecycle-e2e-"));
   const oracles: { close: () => Promise<void> }[] = [];
   let catalog: NclCatalog | null = null;
+  let registrationStore: Awaited<ReturnType<typeof openSqliteStorage>> | undefined;
+  let receiptsVerified = false;
   let deskServer: http.Server | null = null;
   const smokePriv = loadSmokeKey();
   const smoke = await createEphemeralWallet(smokePriv, ark, indexer, serverKey);
@@ -587,9 +589,10 @@ async function main() {
       acceptingOpens: true,
       createdAt: now0,
     });
+    registrationStore = await openSqliteStorage(path.join(rootDir, "renewals"));
     const renewals = nclRenewals(
       await arkade.Arkade.connect({ arkade: ark, emulator, indexer, network: networks.mutinynet }),
-      (await openSqliteStorage(path.join(rootDir, "renewals"))).intentRepository,
+      registrationStore.intentRepository,
     );
     const runner = new NclDeskRunner({
       catalog,
@@ -853,6 +856,7 @@ async function main() {
 
     const renewRes = await runner.renewExpiringSeriesVtxos(Math.floor(Date.now() / 1000));
     assert.equal(renewRes.renewedCoins, 2, `expected 2 renewed coins (vault + mint lane), got ${renewRes.renewedCoins}`);
+    receiptsVerified = true;
     console.log(`  [OK] LIVE verified replacement VTXOs (${renewRes.renewedCoins} legs: 1 vault + 1 mint lane)`);
 
     // Exercise preview + refusal quote events, then verify read-token admin endpoints and write-route 403s
@@ -1058,7 +1062,12 @@ async function main() {
     if (deskServer) await new Promise<void>((resolve) => deskServer!.close(() => resolve()));
     catalog?.close();
     for (const o of oracles) await o.close().catch(() => {});
-    await rm(rootDir, { recursive: true, force: true }).catch(() => {});
+    registrationStore?.db.close();
+    if (registrationStore && !receiptsVerified) {
+      console.warn("Preserved unresolved test registration store", path.join(rootDir, "renewals"));
+    } else {
+      await rm(rootDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
   process.exit(0);
 }
