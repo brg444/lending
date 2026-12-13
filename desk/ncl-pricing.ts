@@ -1,4 +1,8 @@
 import {
+  quoteSeriesExit,
+  type SeriesExitQuoteCalc,
+} from "@arkade-os/derivatives-pricing";
+import {
   DESK_EXTRINSIC_SPREAD_BPS,
   DESK_FINANCING_SPREAD_BPS,
   DUST_SATS,
@@ -88,25 +92,16 @@ export type NclOpenQuoteCalc = {
   daysToMaturity: number;
 };
 
-export type NclExitQuoteCalc =
-  | {
-      mode: "cashless";
-      btcNotionalSats: bigint;
-      netBtcOutSats: bigint;
-      fairLongFraction: number;
-      bidLongFraction: number;
-      daysToMaturity: number;
-    }
-  | {
-      mode: "usd_repay";
-      btcNotionalSats: bigint;
-      btcReturnedSats: bigint;
-      repayUsdCents: bigint;
-      repayUsdUnits: bigint;
-      fairLongFraction: number;
-      askShortFraction: number;
-      daysToMaturity: number;
-    };
+export type NclExitQuoteCalc = SeriesExitQuoteCalc;
+
+// The V1 desk sets its own financing and option spreads, including on exits.
+function deskPolicy(env: NclPricingEnv): NclPricingEnv {
+  return {
+    ...env,
+    financingSpreadBps: env.financingSpreadBps ?? DESK_FINANCING_SPREAD_BPS,
+    extrinsicSpreadBps: env.extrinsicSpreadBps ?? DESK_EXTRINSIC_SPREAD_BPS,
+  };
+}
 
 function validPositiveFinite(n: number | undefined): n is number {
   return typeof n === "number" && Number.isFinite(n) && n > 0;
@@ -364,51 +359,5 @@ export function quoteNclExit(input: {
   usdDecimals?: number;
   env: NclPricingEnv;
 }): { ok: true; quote: NclExitQuoteCalc } | { ok: false; reason: string } {
-  const { series, mode, btcNotionalSats, env } = input;
-  if (!validPositiveFinite(env.fundingRate) || env.fundingRate > 1) {
-    return { ok: false, reason: "funding rate" };
-  }
-  if (btcNotionalSats <= DUST_SATS || btcNotionalSats > Q_MAX) {
-    return { ok: false, reason: "btc_notional_sats" };
-  }
-  const core = computeLongPricingCore(series, env, true);
-  if (!core) return { ok: false, reason: "series unavailable" };
-
-  if (mode === "cashless") {
-    const bidLongFraction = Math.max(0, core.fairLongFraction - core.spreadFraction);
-    const netBtcOutSats = BigInt(Math.floor(Number(btcNotionalSats) * bidLongFraction));
-    if (netBtcOutSats <= DUST_SATS) return { ok: false, reason: "payout below dust" };
-    if (netBtcOutSats >= btcNotionalSats) return { ok: false, reason: "pricing error" };
-    return {
-      ok: true,
-      quote: {
-        mode: "cashless",
-        btcNotionalSats,
-        netBtcOutSats,
-        fairLongFraction: core.fairLongFraction,
-        bidLongFraction,
-        daysToMaturity: core.days,
-      },
-    };
-  }
-
-  const fairShortFraction = Math.max(0, 1 - core.fairLongFraction);
-  const askShortFraction = Math.min(1, fairShortFraction + core.spreadFraction);
-  const notionalUsdCents = (Number(btcNotionalSats) / Number(SATS)) * env.spotCents;
-  const repayUsdCents = BigInt(Math.ceil(notionalUsdCents * askShortFraction));
-  if (repayUsdCents <= 0n) return { ok: false, reason: "pricing error" };
-  const scale = usdScaleFactor(input.usdDecimals ?? 2);
-  return {
-    ok: true,
-    quote: {
-      mode: "usd_repay",
-      btcNotionalSats,
-      btcReturnedSats: btcNotionalSats,
-      repayUsdCents,
-      repayUsdUnits: repayUsdCents * scale,
-      fairLongFraction: core.fairLongFraction,
-      askShortFraction,
-      daysToMaturity: core.days,
-    },
-  };
+  return quoteSeriesExit({ ...input, series: { ...input.series, kind: 0 }, env: deskPolicy(input.env) });
 }
