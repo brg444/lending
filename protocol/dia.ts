@@ -121,28 +121,47 @@ function wordAt(raw: Uint8Array, index: number): bigint {
   return value;
 }
 
-function dyn(raw: Uint8Array, base: number, offset: number): Uint8Array {
-  const start = base + offset;
-  const len = Number(wordAt(raw.subarray(start, start + 32), 0));
+function safeNumber(value: bigint): number {
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("unsafe DIA integer");
+  return Number(value);
+}
+
+// The registry returns a single dynamic tuple with eleven head words.
+function dyn(raw: Uint8Array, field: number): Uint8Array {
+  const offset = safeNumber(wordAt(raw, field + 1));
+  const start = 32 + offset;
+  if (offset % 32 || offset < 11 * 32 || start + 32 > raw.length) throw new Error("invalid DIA offset");
+  const len = safeNumber(wordAt(raw, start / 32));
+  if (start + 32 + len > raw.length) throw new Error("truncated DIA field");
   return raw.subarray(start + 32, start + 32 + len);
 }
 
-/** Decode a `getLatestIntentByType` eth_call result, without the 0x prefix. */
+/**
+ * Decode an unsigned RPC response. A registry print may use either ECDSA S value.
+ * Discard the recovery byte and canonicalize here only. Callers must still verify
+ * the signer because a registry head can belong to a different feed operator.
+ */
 export function decodeIntent(resultHex: string): DiaIntent {
   const raw = hexToBytes(resultHex.replace(/^0x/, ""));
-  const base = Number(wordAt(raw, 0));
-  const heads = Array.from({ length: 11 }, (_, i) => Number(wordAt(raw, 1 + i)));
-  const price = wordAt(raw, 7);
-  const time = Number(wordAt(raw, 8));
-  const nonce = wordAt(raw, 4);
-  const intentExpiry = Number(wordAt(raw, 5));
-  const signature = dyn(raw, base, heads[9]!);
-  if (signature.length !== 65) throw new Error("dia signature");
-  const symbol = new TextDecoder().decode(dyn(raw, base, heads[5]!));
-  const intentType = new TextDecoder().decode(dyn(raw, base, heads[0]!));
-  if (intentType !== "OracleUpdate" || symbol !== "BTC/USD") throw new Error("dia intent");
-  if (wordAt(raw, 3) !== 1050n) throw new Error("dia chain");
-  return { price, time, nonce, intentExpiry, sig: signature.subarray(0, 64) };
+  if (raw.length < 12 * 32 || raw.length % 32 || wordAt(raw, 0) !== 32n) throw new Error("invalid DIA tuple");
+  if (wordAt(raw, 3) !== 1050n) throw new Error("dia chain mismatch");
+  const symbol = new TextDecoder().decode(dyn(raw, 5));
+  const intentType = new TextDecoder().decode(dyn(raw, 0));
+  if (intentType !== "OracleUpdate" || symbol !== "BTC/USD") throw new Error("dia intent type/symbol mismatch");
+
+  const signature = dyn(raw, 9);
+  if (signature.length !== 65) throw new Error("dia signature length invalid");
+  const parsed = secp256k1.Signature.fromBytes(signature.subarray(0, 64), "compact");
+  const canonical = parsed.hasHighS()
+    ? new secp256k1.Signature(parsed.r, secp256k1.Point.Fn.ORDER - parsed.s)
+    : parsed;
+  return {
+    price: wordAt(raw, 7),
+    time: safeNumber(wordAt(raw, 8)),
+    nonce: wordAt(raw, 4),
+    intentExpiry: safeNumber(wordAt(raw, 5)),
+    sig: canonical.toBytes("compact"),
+  };
 }
 
 /** Index into `keys` (default `DIA_PUBKEYS`) that signed `intent`, or `-1` if none match. */
@@ -153,12 +172,23 @@ export function diaKeyIndex(intent: DiaIntent, keys: readonly Uint8Array[] = DIA
     const pk = keys[i]!;
     if (pk.length !== 34 || pk[0] !== 0x10) continue;
     try {
-      if (secp256k1.verify(intent.sig, digest, pk.subarray(1), { prehash: false, lowS: false }) === true) return i;
+      if (secp256k1.verify(intent.sig, digest, pk.subarray(1), { prehash: false, lowS: true }) === true) return i;
     } catch {
       // Try next pinned key.
     }
   }
   return -1;
+}
+
+/** Explicit key indices must agree with the signature before building a witness. */
+export function resolveDiaKey(fixing: {
+  price: bigint; nonce: bigint; time: bigint; intentExpiry: bigint; sig: Uint8Array; diaKey?: bigint;
+}): bigint {
+  if (fixing.time < 0n || fixing.intentExpiry < 0n) throw Error("invalid DIA time");
+  const index = diaKeyIndex({ ...fixing, time: safeNumber(fixing.time), intentExpiry: safeNumber(fixing.intentExpiry) });
+  if (index < 0) throw Error("DIA signature does not match a pinned key");
+  if (fixing.diaKey !== undefined && fixing.diaKey !== BigInt(index)) throw Error("DIA key mismatch");
+  return BigInt(index);
 }
 
 /** A pinned DIA key (or explicit `oraclePk`) signed this intent. A bad signature is false, not an exception. */

@@ -1,3 +1,4 @@
+import { RECORDED_PRIMARY } from "../protocol/dia.fixture.ts";
 import { arkade, CSVMultisigTapscript, Transaction } from "@arkade-os/sdk";
 import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { base64 } from "@scure/base";
@@ -237,7 +238,7 @@ test("Phase 3 & 5 full round-trip: Arrangement B RFQ -> verifyAndBindQuote -> co
   const userScriptHex = bytesToHex(userScriptObj.pkScript);
   const mockSatoraVhtlcScript = p2trHexFromByte(49);
 
-  const now = 1_796_730_000;
+  const now = 1_796_310_900 - 108 * 86_400;
   const expiry = now + 108 * 86_400 - ((now + 108 * 86_400) % 300);
   const satoraRefundLocktime = now + 48 * 3600; // 48h Satora VHTLC locktime
   const minSwapCoinExpiry = satoraRefundLocktime + 3600;
@@ -585,12 +586,11 @@ test("Phase 3 & 5 full round-trip: Arrangement B RFQ -> verifyAndBindQuote -> co
   assert.ok(submittedCloseTxid.length === 64);
 
   // 5. Tier 1 backup DIA settlement (`settleOptionQuoteDiaBackup`) on OptionVaultV4
-  const sampleTime = expiry + 5;
-  const priceCents = 6_000_000n; // $60,000 (between $25k strike and $80k cap)
-  const rawPrice = priceCents * 10_000_000_000_000_000n;
+  const sampleTime = RECORDED_PRIMARY.time;
+  const priceCents = 5_295_025n; // $52,950.25 (between $25k strike and $80k cap)
+  const rawPrice = RECORDED_PRIMARY.price;
   const fixMsg = btcUsdFixDigest({ expiry: BigInt(expiry), cents: priceCents, time: BigInt(sampleTime) });
   const oracleBSig = schnorr.sign(fixMsg, oracleBSecret);
-  const dummyDiaSig = new Uint8Array(64).fill(7);
   let capturedBackupTx: Transaction | null = null;
   const mockVaultChain = {
     getVtxos: async () => ({
@@ -616,9 +616,9 @@ test("Phase 3 & 5 full round-trip: Arrangement B RFQ -> verifyAndBindQuote -> co
       price: rawPrice,
       cents: priceCents,
       time: sampleTime,
-      nonce: 1n,
+      nonce: RECORDED_PRIMARY.nonce,
       intentExpiry: sampleTime + 3600,
-      sig: dummyDiaSig,
+      sig: RECORDED_PRIMARY.sig,
       oracleSig: oracleBSig,
       oraclePk: hexToBytes(oracleBPkHex),
       oraclePkHex: oracleBPkHex,
@@ -641,9 +641,9 @@ test("Phase 3 & 5 full round-trip: Arrangement B RFQ -> verifyAndBindQuote -> co
       price: rawPrice,
       cents: priceCents,
       time: sampleTime,
-      nonce: 1n,
+      nonce: RECORDED_PRIMARY.nonce,
       intentExpiry: sampleTime + 3600,
-      sig: dummyDiaSig,
+      sig: RECORDED_PRIMARY.sig,
       oracleSig: schnorr.sign(fixMsg, oracleCSecret),
       oraclePk: hexToBytes(oracleCPkHex),
       oraclePkHex: oracleCPkHex,
@@ -671,9 +671,9 @@ test("Phase 3 & 5 full round-trip: Arrangement B RFQ -> verifyAndBindQuote -> co
       price: rawPrice,
       cents: priceCents,
       time: sampleTime,
-      nonce: 1n,
+      nonce: RECORDED_PRIMARY.nonce,
       intentExpiry: sampleTime + 3600,
-      sig: dummyDiaSig,
+      sig: RECORDED_PRIMARY.sig,
       oracleSig: oracleBSig,
       oraclePk: hexToBytes(oracleBPkHex),
       oraclePkHex: oracleBPkHex,
@@ -708,9 +708,9 @@ test("Phase 3 & 5 full round-trip: Arrangement B RFQ -> verifyAndBindQuote -> co
             price: rawPrice,
             cents: priceCents,
             time: sampleTime,
-            nonce: 1n,
+            nonce: RECORDED_PRIMARY.nonce,
             intentExpiry: sampleTime + 3600,
-            sig: dummyDiaSig,
+            sig: RECORDED_PRIMARY.sig,
             oracleSig: oracleBSig,
             oraclePk: hexToBytes(oracleBPkHex),
             oraclePkHex: oracleBPkHex,

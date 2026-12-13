@@ -1,3 +1,4 @@
+import { RECORDED_PRIMARY } from "../protocol/dia.fixture.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
@@ -2092,7 +2093,7 @@ test("NCL pseudonymizes caller IPs in SQLite and enforces redemption backoff + o
   const dir = await mkdtemp(path.join(tmpdir(), "ncl-alerts-privacy-"));
   const catalog = await openNclCatalog(dir);
   try {
-    let nowSec = 1_800_000_000;
+    let nowSec = 1_796_310_900 - 90 * 86_400;
     const expiry = BigInt(nowSec + 90 * 86_400);
     const genVault = bindNclGenesisVault({
       publisherPk: PUBLISHER_PK,
@@ -2256,12 +2257,8 @@ test("NCL pseudonymizes caller IPs in SQLite and enforces redemption backoff + o
         return {
           fixing: {
             expiry: Number(expiry),
-            price: 90_000n * 10n ** 18n,
-            cents: 9_000_000n,
-            time: Number(expiry) + 5,
-            nonce: 1n,
-            intentExpiry: Number(expiry) + 3600,
-            sig: new Uint8Array(64).fill(7),
+            ...RECORDED_PRIMARY,
+            cents: 5_295_025n,
             oracleSig: new Uint8Array(64).fill(8),
             oraclePk: ORACLE_A,
             oraclePkHex: bytesToHex(ORACLE_A),

@@ -1,24 +1,17 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { RECORDED_PRIMARY } from "./dia.fixture.ts";
 
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 
-import { centsOf, DIA_PUBKEY, DIA_PUBKEYS, diaKeyIndex, ethAddressOf, intentDigest, intentSigned, localFeed, type DiaIntent } from "./dia.ts";
+import { abiWord, decodeIntent, resolveDiaKey, centsOf, DIA_PUBKEY, DIA_PUBKEYS, diaKeyIndex, ethAddressOf, intentDigest, intentSigned, localFeed, type DiaIntent } from "./dia.ts";
 
 /**
  * Real getIntent for BTC/USD signed by the primary active DIA signer (diaKey = 0,
  * 02b79a8537202478fb5285c4b580d32160471c2671ad8cc0711f9dd8c88f962277) and secondary
  * DIA signer (diaKey = 1, 0211ee120bca9f272034d98b1b026bb4ab735ebeb5da8be6a69bf7ee0ea24cfd48).
  */
-const RECORDED_PRIMARY: DiaIntent = {
-  price: 52950249541040475209728n,
-  time: 1796310958,
-  nonce: 1795165907483585562n,
-  intentExpiry: 1796314558,
-  sig: Buffer.from("ba3cd638cde7b9f311a5e002a8a83919b5be13a86658572bdde23eb095c1568f65387e4f5995e8d589aacd2892a6ad162ebcb39d129ac03a756545908ea2e020", "hex"),
-};
-
 const RECORDED: DiaIntent = {
   price: 63907720609324293160960n,
   time: 1794696202,
@@ -92,4 +85,31 @@ test("localFeed signs verifiable EIP-712 DIA intents and ethAddressOf derives a 
   assert.equal(intentSigned(signed, feed.key), true);
   assert.equal(intentSigned(signed, DIA_PUBKEY), false);
   assert.equal(intentSigned({ ...signed, price: signed.price + 1n }, feed.key), false);
+});
+
+function rpc(intent: DiaIntent): string {
+  const word = (n: number | bigint) => Buffer.from(abiWord(BigInt(n)));
+  const head = [word(32), word(352), word(0), word(1050), word(intent.nonce), word(intent.intentExpiry),
+    word(416), word(intent.price), word(intent.time), word(0), word(480), word(0)];
+  return Buffer.concat([...head, word(12), Buffer.from("OracleUpdate"), Buffer.alloc(20),
+    word(7), Buffer.from("BTC/USD"), Buffer.alloc(25), word(65), intent.sig, Buffer.of(27), Buffer.alloc(31)]).toString("hex");
+}
+
+test("only the registry boundary canonicalizes high-S, and builders verify both pinned keys", () => {
+  for (const [i, sample] of [RECORDED_PRIMARY, RECORDED].entries()) {
+    const { r, s } = secp256k1.Signature.fromBytes(sample.sig);
+    const high = new secp256k1.Signature(r, secp256k1.Point.Fn.ORDER - s).toBytes();
+    const raw = rpc({ ...sample, sig: high });
+    const normalized = decodeIntent("0x" + raw);
+    assert.deepEqual(normalized, { ...sample, sig: Uint8Array.from(sample.sig) });
+    assert.equal(diaKeyIndex({ ...sample, sig: high }), -1);
+    const fixing = { ...normalized, time: BigInt(sample.time), intentExpiry: BigInt(sample.intentExpiry) };
+    assert.equal(resolveDiaKey(fixing), BigInt(i));
+    assert.throws(() => resolveDiaKey({ ...fixing, diaKey: BigInt(1-i) }), /key mismatch/);
+    assert.throws(() => resolveDiaKey({ ...fixing, sig: high, diaKey: BigInt(i) }), /pinned/);
+    assert.throws(() => resolveDiaKey({ ...fixing, price: fixing.price + 1n }), /pinned/);
+    assert.throws(() => resolveDiaKey({ ...fixing, time: 2n ** 54n }), /unsafe/);
+    assert.throws(() => decodeIntent(raw.slice(0, -64)), /truncated/);
+    assert.throws(() => decodeIntent(raw.slice(0, 64) + "ff".repeat(32) + raw.slice(128)), /unsafe/);
+  }
 });

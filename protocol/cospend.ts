@@ -18,7 +18,7 @@ import {
 import { base64 } from "@scure/base";
 
 import { CLOSE_DEADLINE_PACKET_TYPE, DUST_SATS } from "./constants.ts";
-import { centsOf, diaKeyIndex } from "./dia.ts";
+import { centsOf, resolveDiaKey } from "./dia.ts";
 import { bin2num, num2bin } from "./fixing.ts";
 import { bytesToHex } from "./hex.ts";
 
@@ -181,18 +181,6 @@ export type OptionFixingInput = {
   /** 64-byte BIP340 Schnorr signature from `oraclePk` over `btcUsdFixDigest`. */
   oracleSig: Uint8Array;
 };
-
-function resolveDiaKey(fixing: OptionFixingInput): bigint {
-  if (fixing.diaKey !== undefined) return fixing.diaKey;
-  const idx = diaKeyIndex({
-    price: fixing.price,
-    time: Number(fixing.time),
-    nonce: fixing.nonce,
-    intentExpiry: Number(fixing.intentExpiry),
-    sig: fixing.sig,
-  });
-  return idx >= 0 ? BigInt(idx) : 0n;
-}
 
 /**
  * Settle a standalone Shell A `OptionVault`: 1 input (vault), payouts starting at output 0.

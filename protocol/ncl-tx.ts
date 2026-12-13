@@ -11,7 +11,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { calcArkadeCloseSighash } from "./arkade-sighash.ts";
 import { DUST_SATS, Q_MAX } from "./constants.ts";
 import { build, type Built, type Coin, type OptionFixingInput, type SignedSpend } from "./cospend.ts";
-import { centsOf, diaKeyIndex } from "./dia.ts";
+import { centsOf, resolveDiaKey } from "./dia.ts";
 import type { BoundNclExitIntent, BoundNclGenesisVault, BoundNclOpenIntent, BoundNclSeries } from "./ncl-contracts.ts";
 import { NCL_DEFAULT_MIN_COIN_RUNWAY_S, nclLongPayoff, nclShortPayoff } from "./ncl-payoff.ts";
 import { NCL_GENESIS_CONTROL_GIDX } from "./ncl-programs.ts";
@@ -53,18 +53,6 @@ export type NclOracleQuorumSig = {
   /** 64-byte BIP-340 Schnorr signature over `btcUsdFixDigest({ expiry, cents, time })`. */
   sig: Uint8Array;
 };
-
-function resolveDiaKey(fixing: NclDiaFixingBase): bigint {
-  if (fixing.diaKey !== undefined) return fixing.diaKey;
-  const idx = diaKeyIndex({
-    price: fixing.price,
-    time: Number(fixing.time),
-    nonce: fixing.nonce,
-    intentExpiry: Number(fixing.intentExpiry),
-    sig: fixing.sig,
-  });
-  return idx >= 0 ? BigInt(idx) : 0n;
-}
 
 /**
  * Construct the output list (including asset extension `OP_RETURN`) for Series Genesis Tx 0:
