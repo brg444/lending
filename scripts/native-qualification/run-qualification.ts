@@ -4,7 +4,7 @@
  * Exercises Phases 3, 4, and 5 against disposable local `arkd v0.9.27` (`DOCKER_CONTEXT=colima-deriv-ci-*`):
  * - Process A (`desk-process.ts`): lending desk HTTP API, SQLite catalog, NclDeskRunner, authorized native keeper.
  * - Process B (`wallet-process.ts`): independent borrower wallet process with separate keys and position store.
- * - 3 local `OracleService` instances (`@arkade-os/derivatives-infra`) polling live DIA Lasernet with pinned peers.
+ * - 3 local `OracleService` instances (`infra/`) polling live DIA Lasernet with pinned peers.
  *
  * All synthetic keys, SQLite databases, and logs live exclusively in a disposable temp directory outside Git.
  */
@@ -45,7 +45,7 @@ import {
   fetchSeriesQuorumFixing,
   recoverSeriesRenewal,
   SeriesRenewalKeeper,
-} from "@arkade-os/derivatives-infra";
+} from "../../infra/index.ts";
 import {
   collectBatchRegistrations,
   CSVMultisigTapscript,
@@ -372,7 +372,6 @@ try {
   const genesisVault = bindSeriesGenesisVault({
     publisherPk,
     operatorKey,
-    singleOperatorKey: true,
     hrp,
     exitDelay,
   });
@@ -408,7 +407,6 @@ try {
     keeperPkA: hexToBytes(keeperPkA),
     keeperPkB: hexToBytes(keeperPkB),
     operatorKey,
-    singleOperatorKey: true,
     hrp,
   });
 

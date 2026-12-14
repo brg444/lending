@@ -11,7 +11,6 @@ import path from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 
 import {
-  assertConnectSupportsSeriesApproval,
   bindSeriesOpenIntent,
   buildCovenantTx,
   buildSeriesOpenCancel,
@@ -22,13 +21,16 @@ import {
   NATIVE_SERIES_PROGRAM_VERSION,
   payoutVtxo,
   submitNativeOffchain,
-  verifyNativeLoanFundingApproval,
   verifySeriesDescriptor,
   verifySeriesLive,
   xOnly,
 } from "@arkade-os/derivatives-sdk";
 import { seriesLongPayoff } from "@arkade-os/derivatives-pricing";
-import { fetchSeriesQuorumFixing } from "@arkade-os/derivatives-infra";
+import { fetchSeriesQuorumFixing } from "../../infra/index.ts";
+import {
+  assertConnectSupportsSeriesApproval,
+  verifyNativeLoanFundingApproval,
+} from "../../protocol/ncl-native-approval.ts";
 import {
   CSVMultisigTapscript,
   networks,
@@ -250,7 +252,7 @@ if (cmd === "attempt-tampered-open") {
       wireQuote: { ...toWireOpenQuote(rawQuote), payout_pk_script: attackerScriptHex },
       seriesLiveAudit: liveAudit,
       expectedNetwork: "regtest",
-      operator: { operatorKey, singleOperatorKey: true, hrp },
+      operator: { operatorKey, hrp },
       expectedExitDelay: exitDelay,
       expectedGenesisTxid: wireSeries.genesis_txid,
       expectedLoanAmountCents: loanCents,
@@ -289,7 +291,7 @@ if (cmd === "attempt-tampered-open") {
       wireQuote: toWireOpenQuote(rawQuote),
       seriesLiveAudit: liveAudit,
       expectedNetwork: "regtest",
-      operator: { operatorKey, singleOperatorKey: true, hrp },
+      operator: { operatorKey, hrp },
       expectedExitDelay: exitDelay,
       expectedGenesisTxid: wireSeries.genesis_txid,
       expectedLoanAmountCents: loanCents,
@@ -376,7 +378,7 @@ if (cmd === "open-loan") {
     wireQuote: toWireOpenQuote(rawQuote),
     seriesLiveAudit: liveAudit,
     expectedNetwork: "regtest",
-    operator: { operatorKey, singleOperatorKey: true, hrp },
+    operator: { operatorKey, hrp },
     expectedExitDelay: exitDelay,
     expectedGenesisTxid: wireSeries.genesis_txid,
     expectedLoanAmountCents: loanCents,
@@ -479,7 +481,7 @@ if (cmd === "open-and-cancel") {
     wireQuote: toWireOpenQuote(rawQuote),
     seriesLiveAudit: liveAudit,
     expectedNetwork: "regtest",
-    operator: { operatorKey, singleOperatorKey: true, hrp },
+    operator: { operatorKey, hrp },
     expectedExitDelay: exitDelay,
     expectedGenesisTxid: wireSeries.genesis_txid,
     expectedLoanAmountCents: loanCents,
@@ -543,7 +545,6 @@ if (cmd === "open-and-cancel") {
     payoutAmount: approval.quote.payoutAmount,
     deadline: BigInt(approval.quote.deadline),
     operatorKey,
-    singleOperatorKey: true,
     exitDelay,
     hrp,
   });
@@ -595,7 +596,7 @@ if (cmd === "redeem-long") {
   const series = verifySeriesDescriptor({
     wire: wireSeries,
     expectedNetwork: "regtest",
-    operator: { operatorKey, singleOperatorKey: true, hrp },
+    operator: { operatorKey, hrp },
     expectedGenesisTxid: op.genesisTxid,
     requireExplicitProgramVersion: true,
   });

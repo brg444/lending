@@ -29,7 +29,7 @@ import {
   type RenewalCandidate,
   type RenewalFeeProvider,
   type RenewalRoundReceipt,
-} from "@arkade-os/derivatives-infra";
+} from "../infra/index.ts";
 import {
   collectBatchRegistrations,
   type ArkProvider,
@@ -92,7 +92,6 @@ export function bindNativeRegisteredSeries(
     keeperPkB: hexToBytes(keeperPkB),
     emergencyDelay: BigInt(series.emergencyDelay),
     operatorKey: opts.serverKey,
-    singleOperatorKey: true,
     hrp: opts.hrp,
   });
 }
@@ -118,7 +117,6 @@ export function bindNativeOpenIntentForQuote(input: {
     payoutAmount: input.payoutAmount,
     deadline: input.deadline,
     operatorKey: input.serverKey,
-    singleOperatorKey: true,
     exitDelay: input.exitDelay,
     hrp: input.hrp,
   });
@@ -139,7 +137,6 @@ export function bindNativeExitIntentForQuote(input: {
     minBtcOut: input.minBtcOut,
     deadline: input.deadline,
     operatorKey: input.serverKey,
-    singleOperatorKey: true,
     exitDelay: input.exitDelay,
     hrp: input.hrp,
   });
@@ -201,7 +198,7 @@ export type NativeRenewalService = {
 /**
  * Authorized native keeper service delegating proof signing, fee estimation,
  * batch participation, SQLite registration locks, and indexer reconciliation
- * directly to `@arkade-os/derivatives-infra`.
+ * directly to `infra/`.
  */
 export function createNativeRenewalService(opts: {
   arkProvider: ArkProvider;

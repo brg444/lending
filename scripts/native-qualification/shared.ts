@@ -6,8 +6,8 @@ import {
   bytesToHex,
   type LiveControlHolder,
   type WireSeriesDescriptor,
-  type WireSeriesOpenQuote,
 } from "@arkade-os/derivatives-sdk";
+import type { WireSeriesOpenQuote } from "../../protocol/ncl-native-verify.ts";
 import {
   RestIndexerProvider,
   Transaction,

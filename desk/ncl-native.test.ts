@@ -10,10 +10,9 @@ import {
   NATIVE_SERIES_PROGRAM_VERSION,
   payoutVtxo,
   verifySeriesDescriptor,
-  verifySeriesOpenQuote,
   type WireSeriesDescriptor,
-  type WireSeriesOpenQuote,
 } from "@arkade-os/derivatives-sdk";
+import { verifySeriesOpenQuote, type WireSeriesOpenQuote } from "../protocol/ncl-native-verify.ts";
 import { CSVMultisigTapscript, networks, Transaction } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
 
@@ -164,7 +163,6 @@ test("native series_native_v1 desk registration, direct-BTC quoting, pause-opens
       keeperPkA: hexToBytes(keeperPkA),
       keeperPkB: hexToBytes(keeperPkB),
       operatorKey: serverKey,
-      singleOperatorKey: true,
       hrp: networks.regtest.hrp,
     });
     assert.equal(seriesBody.addresses.vault, expectedNative.vaultAddress);
@@ -238,7 +236,7 @@ test("native series_native_v1 desk registration, direct-BTC quoting, pause-opens
     const verifiedSeries = verifySeriesDescriptor({
       wire: wireSeries,
       expectedNetwork: "regtest",
-      operator: { operatorKey: serverKey, singleOperatorKey: true, hrp: networks.regtest.hrp },
+      operator: { operatorKey: serverKey, hrp: networks.regtest.hrp },
       expectedGenesisTxid: genesisTxid,
       requireExplicitProgramVersion: true,
     });
@@ -276,7 +274,7 @@ test("native series_native_v1 desk registration, direct-BTC quoting, pause-opens
       walletSpotCents: 5_000_000,
       expectedExitDelay: exitDelay,
       userPkHex: userPk,
-      operator: { operatorKey: serverKey, singleOperatorKey: true, hrp: networks.regtest.hrp },
+      operator: { operatorKey: serverKey, hrp: networks.regtest.hrp },
       nowSec: now,
       requireExplicitProgramVersion: true,
     });

@@ -19,7 +19,7 @@ import {
   fetchSeriesQuorumFixing,
   type RenewalCandidate,
   type RenewalFeeProvider,
-} from "@arkade-os/derivatives-infra";
+} from "../../infra/index.ts";
 import {
   CSVMultisigTapscript,
   networks,
