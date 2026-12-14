@@ -4,16 +4,32 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@arkade-os/sdk': 0.5.22
+  '@arkade-os/derivatives-contracts': file:./vendor/arkade-os-derivatives-contracts-0.1.0.tgz
+  '@arkade-os/derivatives-pricing': file:./vendor/arkade-os-derivatives-pricing-0.1.0.tgz
+  '@arkade-os/derivatives-sdk': file:./vendor/arkade-os-derivatives-sdk-0.1.0.tgz
+  '@arkade-os/derivatives-infra': file:./vendor/arkade-os-derivatives-infra-0.1.0.tgz
+
 importers:
 
   .:
     dependencies:
+      '@arkade-os/derivatives-contracts':
+        specifier: file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz
+        version: file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz
+      '@arkade-os/derivatives-infra':
+        specifier: file:vendor/arkade-os-derivatives-infra-0.1.0.tgz
+        version: file:vendor/arkade-os-derivatives-infra-0.1.0.tgz(@arkade-os/compiler@0.1.0)
       '@arkade-os/derivatives-pricing':
-        specifier: file:./vendor/arkade-os-derivatives-pricing-0.1.0.tgz
+        specifier: file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz
         version: file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz
+      '@arkade-os/derivatives-sdk':
+        specifier: file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz
+        version: file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz(@arkade-os/compiler@0.1.0)
       '@arkade-os/sdk':
-        specifier: 0.5.13
-        version: 0.5.13(@arkade-os/compiler@0.1.0)
+        specifier: 0.5.22
+        version: 0.5.22(@arkade-os/compiler@0.1.0)
       '@noble/curves':
         specifier: 2.4.0
         version: 2.4.0
@@ -40,15 +56,27 @@ packages:
     resolution: {integrity: sha512-GNiltjTqAvIGclUSGbgIvb+OkpDY5c7hrml5WvhSH5oJv7zrytTVqvDmplOp+nrWpMpnl9rfQs2j/sAI902J3g==}
     engines: {node: '>=22.12.0'}
 
+  '@arkade-os/derivatives-contracts@file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz':
+    resolution: {integrity: sha512-RQbHUor00bO7cccAGW30LUuJmori3oxfTlzn1tafk9BTkhM0hGiA4qpkKCiNxFn4Jz7XypTHKz3r7S1BPYLFAg==, tarball: file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz}
+    version: 0.1.0
+
+  '@arkade-os/derivatives-infra@file:vendor/arkade-os-derivatives-infra-0.1.0.tgz':
+    resolution: {integrity: sha512-Mb3tM1s5JWwEgju0WIX2UGSLCTMeNas1hBs4vFlAnbfOS34NJwPNkYe8trbGA8UWvNwkKobwhpoSguPyBtLMdQ==, tarball: file:vendor/arkade-os-derivatives-infra-0.1.0.tgz}
+    version: 0.1.0
+
   '@arkade-os/derivatives-pricing@file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz':
     resolution: {integrity: sha512-Rkhh7MUhPcYr23O7hNNQXNisAfaYTNbh/YSQc8OIeIaVKE9X25qqxN04XFlmM3evTHEE0uIgPd4LaZBOKS+Maw==, tarball: file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz}
     version: 0.1.0
 
-  '@arkade-os/sdk@0.5.13':
-    resolution: {integrity: sha512-BoSXlYLxg8G2hdl93LoKFToeVPn3A+qLTOWsI/0i6J6H1htF9jcFm19tBvFzsn5wVhl41Qy8Y7P12wnqiPE/fQ==}
+  '@arkade-os/derivatives-sdk@file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz':
+    resolution: {integrity: sha512-UWX/DMuqwDUqRRd9fEtWDilZ0W1lURnpE3RxEQ1JwX2uvBrcRUtLl1hd1HLMIUpnxmWCyGzuS3SXSi3STRY5ow==, tarball: file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz}
+    version: 0.1.0
+
+  '@arkade-os/sdk@0.5.22':
+    resolution: {integrity: sha512-BlWLGqq/tLgcOLsDz9ZFyZbRnOoeRp2WX0PYTHqPFFCi2wgttNgoX5k60icNhv6ZMiFLopnen6WWfeazcUXA/g==}
     engines: {node: '>=22.13.0 <27'}
     peerDependencies:
-      '@arkade-os/compiler': ^0.1.0-rc.1
+      '@arkade-os/compiler': ^0.1.0 || ^0.2.0
       '@react-native-async-storage/async-storage': '>=1.0.0'
       expo: '>=54.0.0'
       expo-background-task: ~1.0.10 || >=55.0.0
@@ -118,6 +146,10 @@ packages:
     engines: {node: '>=20.19.0'}
     hasBin: true
 
+  '@noble/ciphers@2.1.1':
+    resolution: {integrity: sha512-bysYuiVfhxNJuldNXlFEitTVdNnYUc+XNJZd7Qm2a5j1vZHgY+fazadNFWFaMK/2vye0JVlxV3gHmC0WDfAOQw==}
+    engines: {node: '>= 20.19.0'}
+
   '@noble/curves@2.4.0':
     resolution: {integrity: sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew==}
     engines: {node: '>= 20.19.0'}
@@ -129,9 +161,6 @@ packages:
   '@noble/hashes@2.4.0':
     resolution: {integrity: sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==}
     engines: {node: '>= 20.19.0'}
-
-  '@noble/secp256k1@3.0.0':
-    resolution: {integrity: sha512-NJBaR352KyIvj3t6sgT/+7xrNyF9Xk9QlLSIqUGVUYlsnDTAUqY8LOmwpcgEx4AMJXRITQ5XEVHD+mMaPfr3mg==}
 
   '@scure/base@2.4.0':
     resolution: {integrity: sha512-thZ1TuJwFwBblOhgsjDKvvGirBxNp+wSvY/DR6tJBJOTDhdAAcHJ8Vbr2eFnqaxeca4+t0i9KBf+uHYGWwZORg==}
@@ -203,14 +232,63 @@ snapshots:
 
   '@arkade-os/compiler@0.1.0': {}
 
+  '@arkade-os/derivatives-contracts@file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz': {}
+
+  '@arkade-os/derivatives-infra@file:vendor/arkade-os-derivatives-infra-0.1.0.tgz(@arkade-os/compiler@0.1.0)':
+    dependencies:
+      '@arkade-os/derivatives-contracts': file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz
+      '@arkade-os/derivatives-pricing': file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz
+      '@arkade-os/derivatives-sdk': file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz(@arkade-os/compiler@0.1.0)
+      '@arkade-os/sdk': 0.5.22(@arkade-os/compiler@0.1.0)
+      '@noble/curves': 2.4.0
+      '@noble/hashes': 2.0.1
+      '@scure/base': 2.4.0
+    transitivePeerDependencies:
+      - '@arkade-os/compiler'
+      - '@ledgerhq/ledger-bitcoin'
+      - '@react-native-async-storage/async-storage'
+      - bip32
+      - bitcoinjs-lib
+      - bufferutil
+      - ecpair
+      - expo
+      - expo-background-task
+      - expo-sqlite
+      - expo-task-manager
+      - utf-8-validate
+
   '@arkade-os/derivatives-pricing@file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz': {}
 
-  '@arkade-os/sdk@0.5.13(@arkade-os/compiler@0.1.0)':
+  '@arkade-os/derivatives-sdk@file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz(@arkade-os/compiler@0.1.0)':
+    dependencies:
+      '@arkade-os/derivatives-contracts': file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz
+      '@arkade-os/derivatives-pricing': file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz
+      '@arkade-os/sdk': 0.5.22(@arkade-os/compiler@0.1.0)
+      '@noble/curves': 2.4.0
+      '@noble/hashes': 2.0.1
+      '@scure/base': 2.4.0
+      '@scure/btc-signer': 2.4.1
+    transitivePeerDependencies:
+      - '@arkade-os/compiler'
+      - '@ledgerhq/ledger-bitcoin'
+      - '@react-native-async-storage/async-storage'
+      - bip32
+      - bitcoinjs-lib
+      - bufferutil
+      - ecpair
+      - expo
+      - expo-background-task
+      - expo-sqlite
+      - expo-task-manager
+      - utf-8-validate
+
+  '@arkade-os/sdk@0.5.22(@arkade-os/compiler@0.1.0)':
     dependencies:
       '@bitcoinerlab/descriptors-scure': 3.1.7
       '@marcbachmann/cel-js': 8.0.0
+      '@noble/ciphers': 2.1.1
       '@noble/curves': 2.4.0
-      '@noble/secp256k1': 3.0.0
+      '@noble/hashes': 2.4.0
       '@scure/base': 2.4.0
       '@scure/bip39': 2.4.0
       '@scure/btc-signer': 2.4.1
@@ -259,6 +337,8 @@ snapshots:
 
   '@marcbachmann/cel-js@8.0.0': {}
 
+  '@noble/ciphers@2.1.1': {}
+
   '@noble/curves@2.4.0':
     dependencies:
       '@noble/hashes': 2.4.0
@@ -266,8 +346,6 @@ snapshots:
   '@noble/hashes@2.0.1': {}
 
   '@noble/hashes@2.4.0': {}
-
-  '@noble/secp256k1@3.0.0': {}
 
   '@scure/base@2.4.0': {}
 
