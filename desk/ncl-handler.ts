@@ -31,6 +31,9 @@ import type { OracleLatest } from "../settle/oracle.ts";
 import { resolveAdminRole, type ApiResponse, type DeskApiRequest } from "./api.ts";
 import { optionSpot } from "./guards.ts";
 import {
+  NATIVE_SERIES_PROGRAM_VERSION,
+  NCL_V1_PROGRAM_VERSION,
+  parseNclProgramVersion,
   type NclCatalog,
   type NclExitQuoteRow,
   type NclOpenQuoteRow,
@@ -246,6 +249,8 @@ export type NclDeskContext = {
   emulatorKey: Uint8Array;
   defaultBackupPkA: string;
   defaultBackupPkB: string;
+  /** Native series issuance (`series_native_v1`) stays disabled by default until explicitly opted in. */
+  enableNativeSeries?: boolean;
   /** Optional native Arkade USD AssetId for Rail B loan payouts and USD early repayment. */
   usdAssetId?: string | null;
   /** Decimal precision of `usdAssetId` (default 2 = USD cents, e.g. 6 = micro-USD). */
@@ -364,6 +369,7 @@ function serializeSeries(
   chainStats?: NclSeriesChainStats | null,
 ) {
   return {
+    program_version: s.programVersion ?? NCL_V1_PROGRAM_VERSION,
     series_id: s.seriesId,
     symbol: s.symbol,
     network: s.network,
@@ -422,6 +428,8 @@ function serializeSeries(
 
 function openQuoteView(row: NclOpenQuoteRow, mmId: string, series: NclRegisteredSeries | null) {
   return {
+    program_version: row.programVersion ?? series?.programVersion ?? NCL_V1_PROGRAM_VERSION,
+    ...(series ? { genesis_txid: series.genesisTxid } : {}),
     quote_id: row.quoteId,
     mm_id: mmId,
     series_id: row.seriesId,
@@ -461,6 +469,8 @@ function openQuoteView(row: NclOpenQuoteRow, mmId: string, series: NclRegistered
 
 function exitQuoteView(row: NclExitQuoteRow, mmId: string, series: NclRegisteredSeries | null) {
   return {
+    program_version: row.programVersion ?? series?.programVersion ?? NCL_V1_PROGRAM_VERSION,
+    ...(series ? { genesis_txid: series.genesisTxid } : {}),
     quote_id: row.quoteId,
     mm_id: mmId,
     series_id: row.seriesId,
@@ -795,6 +805,17 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       const body = asObject(raw);
       if (!body) return { status: 400, body: { error: "json" } };
 
+      const programVersion = parseNclProgramVersion(body.program_version);
+      if (!programVersion) {
+        return { status: 400, body: { error: "unsupported program_version" } };
+      }
+      if (programVersion === NATIVE_SERIES_PROGRAM_VERSION && !ctx.enableNativeSeries) {
+        return { status: 403, body: { error: "native series issuance disabled" } };
+      }
+      if (programVersion !== NCL_V1_PROGRAM_VERSION) {
+        return { status: 400, body: { error: "use native series registration for series_native_v1" } };
+      }
+
       const strike1 = parsePositiveBigInt(body.strike1);
       const strike2 = parseNonNegativeBigInt(body.strike2 ?? 0);
       const expiry = parsePositiveBigInt(body.expiry);
@@ -870,6 +891,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       }
 
       const record: NclRegisteredSeries = {
+        programVersion,
         seriesId,
         symbol,
         network: ctx.network,
@@ -1632,6 +1654,18 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (!series || !series.active) {
         return recordRefusal(now, 404, "series not found", { seriesId, callerKey });
       }
+      if (body.program_version !== undefined) {
+        const requestedVersion = parseNclProgramVersion(body.program_version);
+        if (!requestedVersion) {
+          return recordRefusal(now, 400, "unsupported program_version", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+        }
+        if (requestedVersion !== (series.programVersion ?? NCL_V1_PROGRAM_VERSION)) {
+          return recordRefusal(now, 409, "program_version mismatch", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+        }
+      }
+      if (typeof body.genesis_txid === "string" && body.genesis_txid.trim().toLowerCase() !== series.genesisTxid.toLowerCase()) {
+        return recordRefusal(now, 409, "genesis_txid mismatch", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+      }
       if (!series.acceptingOpens) {
         return recordRefusal(now, 409, "series paused", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
       }
@@ -1864,6 +1898,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
 
       const row: NclOpenQuoteRow = {
         quoteId,
+        programVersion: series.programVersion ?? NCL_V1_PROGRAM_VERSION,
         seriesId: series.seriesId,
         status: "open",
         payoutRail: q.payoutRail,
@@ -1939,6 +1974,18 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (!SERIES_ID_RE.test(seriesId)) return recordRefusal(now, 400, "invalid series_id", { callerKey });
       const series = ctx.catalog.getSeries(seriesId);
       if (!series) return recordRefusal(now, 404, "series not found", { seriesId, callerKey });
+      if (body.program_version !== undefined) {
+        const requestedVersion = parseNclProgramVersion(body.program_version);
+        if (!requestedVersion) {
+          return recordRefusal(now, 400, "unsupported program_version", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+        }
+        if (requestedVersion !== (series.programVersion ?? NCL_V1_PROGRAM_VERSION)) {
+          return recordRefusal(now, 409, "program_version mismatch", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+        }
+      }
+      if (typeof body.genesis_txid === "string" && body.genesis_txid.trim().toLowerCase() !== series.genesisTxid.toLowerCase()) {
+        return recordRefusal(now, 409, "genesis_txid mismatch", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+      }
       if (!series.active) {
         return recordRefusal(now, 409, "series paused", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
       }
@@ -2089,6 +2136,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
 
       const row: NclExitQuoteRow = {
         quoteId,
+        programVersion: series.programVersion ?? NCL_V1_PROGRAM_VERSION,
         seriesId: series.seriesId,
         status: "open",
         mode: q.mode,

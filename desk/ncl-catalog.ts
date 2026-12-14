@@ -4,7 +4,23 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 import type { NclSeriesDescriptor } from "../protocol/ncl-series.ts";
 
+export const NCL_V1_PROGRAM_VERSION = "ncl_v1" as const;
+export const NATIVE_SERIES_PROGRAM_VERSION = "series_native_v1" as const;
+export type NclProgramVersion = typeof NCL_V1_PROGRAM_VERSION | typeof NATIVE_SERIES_PROGRAM_VERSION;
+
+export function parseNclProgramVersion(raw: unknown): NclProgramVersion | null {
+  if (raw === undefined || raw === null) return NCL_V1_PROGRAM_VERSION;
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim();
+  if (clean === NCL_V1_PROGRAM_VERSION) return NCL_V1_PROGRAM_VERSION;
+  if (clean === NATIVE_SERIES_PROGRAM_VERSION) return NATIVE_SERIES_PROGRAM_VERSION;
+  return null;
+}
+
 export type NclRegisteredSeries = NclSeriesDescriptor & {
+  programVersion?: NclProgramVersion;
+  keeperPkA?: string | null;
+  keeperPkB?: string | null;
   placeholderBurnTxid: string;
   bindTxids: string[];
   genesisVaultPkScriptHex: string;
@@ -124,6 +140,7 @@ export type NclRedemptionRow = {
 
 export type NclOpenQuoteRow = {
   quoteId: string;
+  programVersion?: NclProgramVersion;
   seriesId: string;
   status: NclQuoteStatus;
   payoutRail: "btc" | "usd";
@@ -152,6 +169,7 @@ export type NclOpenQuoteRow = {
 
 export type NclExitQuoteRow = {
   quoteId: string;
+  programVersion?: NclProgramVersion;
   seriesId: string;
   status: NclQuoteStatus;
   mode: "cashless" | "usd_repay";
@@ -219,6 +237,7 @@ export class NclLanePool {
 
 type SeriesDbRow = {
   series_id: string;
+  program_version?: string | null;
   symbol: string;
   network: string;
   strike1: string;
@@ -241,6 +260,8 @@ type SeriesDbRow = {
   oracle_c_pk: string;
   backup_pk_a: string;
   backup_pk_b: string;
+  keeper_pk_a?: string | null;
+  keeper_pk_b?: string | null;
   emergency_delay: number;
   active: number;
   accepting_opens: number;
@@ -249,6 +270,7 @@ type SeriesDbRow = {
 
 type OpenQuoteDbRow = {
   quote_id: string;
+  program_version?: string | null;
   series_id: string;
   status: NclQuoteStatus;
   payout_rail: "btc" | "usd";
@@ -277,6 +299,7 @@ type OpenQuoteDbRow = {
 
 type ExitQuoteDbRow = {
   quote_id: string;
+  program_version?: string | null;
   series_id: string;
   status: NclQuoteStatus;
   mode: "cashless" | "usd_repay";
@@ -329,7 +352,9 @@ type RedemptionDbRow = {
 };
 
 function rowToSeries(r: SeriesDbRow): NclRegisteredSeries {
+  const programVersion = parseNclProgramVersion(r.program_version) ?? NCL_V1_PROGRAM_VERSION;
   return {
+    programVersion,
     seriesId: r.series_id,
     symbol: r.symbol,
     network: r.network,
@@ -353,6 +378,8 @@ function rowToSeries(r: SeriesDbRow): NclRegisteredSeries {
     oracleC: r.oracle_c_pk,
     backupPkA: r.backup_pk_a,
     backupPkB: r.backup_pk_b,
+    ...(r.keeper_pk_a ? { keeperPkA: r.keeper_pk_a } : {}),
+    ...(r.keeper_pk_b ? { keeperPkB: r.keeper_pk_b } : {}),
     emergencyDelay: r.emergency_delay,
     active: r.active === 1,
     acceptingOpens: r.accepting_opens !== 0,
@@ -363,6 +390,7 @@ function rowToSeries(r: SeriesDbRow): NclRegisteredSeries {
 function rowToOpenQuote(r: OpenQuoteDbRow): NclOpenQuoteRow {
   return {
     quoteId: r.quote_id,
+    programVersion: parseNclProgramVersion(r.program_version) ?? NCL_V1_PROGRAM_VERSION,
     seriesId: r.series_id,
     status: r.status,
     payoutRail: r.payout_rail,
@@ -393,6 +421,7 @@ function rowToOpenQuote(r: OpenQuoteDbRow): NclOpenQuoteRow {
 function rowToExitQuote(r: ExitQuoteDbRow): NclExitQuoteRow {
   return {
     quoteId: r.quote_id,
+    programVersion: parseNclProgramVersion(r.program_version) ?? NCL_V1_PROGRAM_VERSION,
     seriesId: r.series_id,
     status: r.status,
     mode: r.mode,
@@ -500,6 +529,7 @@ export class NclCatalog {
 
       CREATE TABLE IF NOT EXISTS ncl_series (
         series_id TEXT PRIMARY KEY,
+        program_version TEXT NOT NULL DEFAULT 'ncl_v1',
         symbol TEXT NOT NULL,
         network TEXT NOT NULL,
         strike1 TEXT NOT NULL,
@@ -522,6 +552,8 @@ export class NclCatalog {
         oracle_c_pk TEXT NOT NULL,
         backup_pk_a TEXT NOT NULL,
         backup_pk_b TEXT NOT NULL,
+        keeper_pk_a TEXT,
+        keeper_pk_b TEXT,
         emergency_delay INTEGER NOT NULL,
         active INTEGER NOT NULL DEFAULT 1,
         accepting_opens INTEGER NOT NULL DEFAULT 1,
@@ -530,6 +562,7 @@ export class NclCatalog {
 
       CREATE TABLE IF NOT EXISTS ncl_open_quotes (
         quote_id TEXT PRIMARY KEY,
+        program_version TEXT NOT NULL DEFAULT 'ncl_v1',
         series_id TEXT NOT NULL,
         status TEXT NOT NULL,
         payout_rail TEXT NOT NULL,
@@ -567,10 +600,23 @@ export class NclCatalog {
     } catch {
       // Column already present on freshly created or migrated tables.
     }
+    for (const stmt of [
+      `ALTER TABLE ncl_series ADD COLUMN program_version TEXT NOT NULL DEFAULT 'ncl_v1'`,
+      `ALTER TABLE ncl_series ADD COLUMN keeper_pk_a TEXT`,
+      `ALTER TABLE ncl_series ADD COLUMN keeper_pk_b TEXT`,
+      `ALTER TABLE ncl_open_quotes ADD COLUMN program_version TEXT NOT NULL DEFAULT 'ncl_v1'`,
+    ]) {
+      try {
+        this.db.exec(stmt);
+      } catch {
+        // Column already present on freshly created or migrated tables.
+      }
+    }
     this.db.exec(`
 
       CREATE TABLE IF NOT EXISTS ncl_exit_quotes (
         quote_id TEXT PRIMARY KEY,
+        program_version TEXT NOT NULL DEFAULT 'ncl_v1',
         series_id TEXT NOT NULL,
         status TEXT NOT NULL,
         mode TEXT NOT NULL,
@@ -630,22 +676,27 @@ export class NclCatalog {
       );
       CREATE INDEX IF NOT EXISTS idx_ncl_redemptions_series ON ncl_redemptions(series_id, redeemed_at DESC);
     `);
+    try {
+      this.db.exec(`ALTER TABLE ncl_exit_quotes ADD COLUMN program_version TEXT NOT NULL DEFAULT 'ncl_v1'`);
+    } catch {
+      // Column already present on freshly created or migrated tables.
+    }
 
     this.stmtUpsertSeries = this.db.prepare(`
       INSERT INTO ncl_series (
-        series_id, symbol, network, strike1, strike2, expiry,
+        series_id, program_version, symbol, network, strike1, strike2, expiry,
         genesis_txid, placeholder_burn_txid, bind_txids_json, genesis_vault_pk_script,
         control_asset_id, long_asset_id, short_asset_id,
         vault_address, mint_address, vault_pk_script, mint_pk_script,
         lane_count, oracle_pk, oracle_b_pk, oracle_c_pk,
-        backup_pk_a, backup_pk_b, emergency_delay, active, accepting_opens, created_at
+        backup_pk_a, backup_pk_b, keeper_pk_a, keeper_pk_b, emergency_delay, active, accepting_opens, created_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?
       )
       ON CONFLICT(series_id) DO NOTHING
     `);
@@ -656,13 +707,13 @@ export class NclCatalog {
 
     this.stmtInsertOpenQuote = this.db.prepare(`
       INSERT INTO ncl_open_quotes (
-        quote_id, series_id, status, payout_rail, loan_amount_cents, btc_notional_sats,
+        quote_id, program_version, series_id, status, payout_rail, loan_amount_cents, btc_notional_sats,
         payout_amount, payout_sats_equivalent, payout_asset_id, payout_pk_script,
         user_pk, user_payout_key, intent_address, intent_pk_script,
         deadline, valid_until, exit_delay, min_coin_expiry, repayment_amount_cents, cap_amount_cents,
         opening_ltv, simple_apr, fill_txid, caller_key, created_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -688,12 +739,12 @@ export class NclCatalog {
 
     this.stmtInsertExitQuote = this.db.prepare(`
       INSERT INTO ncl_exit_quotes (
-        quote_id, series_id, status, mode, btc_notional_sats, net_btc_out_sats,
+        quote_id, program_version, series_id, status, mode, btc_notional_sats, net_btc_out_sats,
         repay_usd_cents, repay_usd_units, repay_asset_id,
         user_pk, user_payout_key, intent_address, intent_pk_script,
         deadline, valid_until, exit_delay, fill_txid, caller_key, created_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?
@@ -756,8 +807,11 @@ export class NclCatalog {
 
   /** Register a verified NCL series. Returns `false` if `seriesId` already exists (immutable once registered). */
   registerSeries(series: NclSeriesRegistrationInput): boolean {
+    const programVersion = parseNclProgramVersion(series.programVersion);
+    if (!programVersion) throw new Error(`unsupported programVersion: ${String(series.programVersion)}`);
     const res = this.stmtUpsertSeries.run(
       series.seriesId,
+      programVersion,
       series.symbol,
       series.network,
       series.strike1.toString(),
@@ -780,6 +834,8 @@ export class NclCatalog {
       series.oracleC,
       series.backupPkA,
       series.backupPkB,
+      series.keeperPkA ?? null,
+      series.keeperPkB ?? null,
       series.emergencyDelay,
       series.active ? 1 : 0,
       series.acceptingOpens === false ? 0 : 1,
@@ -816,8 +872,11 @@ export class NclCatalog {
   }
 
   insertOpenQuote(row: NclOpenQuoteRow): void {
+    const programVersion = parseNclProgramVersion(row.programVersion);
+    if (!programVersion) throw new Error(`unsupported programVersion: ${String(row.programVersion)}`);
     this.stmtInsertOpenQuote.run(
       row.quoteId,
+      programVersion,
       row.seriesId,
       row.status,
       row.payoutRail,
@@ -949,8 +1008,11 @@ export class NclCatalog {
   }
 
   insertExitQuote(row: NclExitQuoteRow): void {
+    const programVersion = parseNclProgramVersion(row.programVersion);
+    if (!programVersion) throw new Error(`unsupported programVersion: ${String(row.programVersion)}`);
     this.stmtInsertExitQuote.run(
       row.quoteId,
+      programVersion,
       row.seriesId,
       row.status,
       row.mode,
