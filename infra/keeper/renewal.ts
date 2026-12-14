@@ -225,14 +225,15 @@ export function createArkadeRenewalSubmitter(opts: {
       : deleteProofBase64;
 
     const coins: Record<string, unknown>[] = candidates.map((c, k) => {
-      const fn = c.leg.script.functionByName("reboard");
+      const script = "vtxoScript" in c.leg.script ? c.leg.script.vtxoScript : c.leg.script;
+      const fn = script.functionByName("reboard");
       if (!fn?.arkadeScript) throw new Error(`missing reboard function on ${c.outpointKey}`);
       return {
         txid: c.leg.coin.txid,
         vout: c.leg.coin.vout,
         value: Number(c.leg.coin.value),
-        script: bytesToHex(c.leg.script.pkScript),
-        tapTree: c.leg.script.encode(),
+        script: bytesToHex(script.pkScript),
+        tapTree: script.encode(),
         forfeitTapLeafScript: fn.tapLeafScript,
         proofTapLeafScript: fn.tapLeafScript,
         arkadeScriptBytes: emulatorEntries[k]?.script ?? fn.arkadeScript,
@@ -242,13 +243,16 @@ export function createArkadeRenewalSubmitter(opts: {
     });
 
     const recipients: Recipient[] =
-      candidates.map((c) => ({
-        address: c.leg.script.address(net.hrp, c.leg.script.keys.operatorKey).encode(),
-        amount: Number(c.leg.coin.value),
-        ...(c.leg.coin.assets?.length
-          ? { assets: c.leg.coin.assets }
-          : {}),
-      }));
+      candidates.map((c) => {
+        const script = "vtxoScript" in c.leg.script ? c.leg.script.vtxoScript : c.leg.script;
+        return {
+          address: script.address(net.hrp, script.keys.operatorKey).encode(),
+          amount: Number(c.leg.coin.value),
+          ...(c.leg.coin.assets?.length
+            ? { assets: c.leg.coin.assets }
+            : {}),
+        };
+      });
 
     let selectiveFeeSigner:
       | {
