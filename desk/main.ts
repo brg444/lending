@@ -88,7 +88,11 @@ import {
   type NclSeriesInventory,
 } from "./ncl-handler.ts";
 import {
+  createNativeFeeProvider,
+  createNativeRenewalService,
+  createNativeRunnerRenewalDeps,
   isNativeSeries,
+  resolveNativeKeeperAuth,
   submitNativeDeskTx,
   verifyNativeRegisteredSeriesLive,
 } from "./ncl-native.ts";
@@ -1320,8 +1324,51 @@ async function checkNclQuotingHealth(): Promise<void> {
 }
 
 const nclEnableNativeSeries = process.env.NCL_ENABLE_NATIVE_SERIES === "1";
+const renewalStorage = nclCatalog
+  ? await openSqliteStorage(path.join(dataDir, "renewals"), netProfile.id + ".sqlite")
+  : undefined;
 const renewals = nclCatalog
-  ? nclRenewals(client, (await openSqliteStorage(path.join(dataDir, "renewals"), netProfile.id + ".sqlite")).intentRepository)
+  ? nclRenewals(client, renewalStorage!.intentRepository)
+  : undefined;
+const nativeKeeperAuth = nclCatalog
+  ? resolveNativeKeeperAuth({
+      enableNativeSeries: nclEnableNativeSeries,
+      hasRegisteredNativeSeries: nclCatalog.listSeries().some(isNativeSeries),
+      keeperKeyHex: process.env.NCL_NATIVE_KEEPER_KEY,
+      keeperIdxRaw: process.env.NCL_NATIVE_KEEPER_IDX,
+    })
+  : null;
+const nativeRenewalService = nclCatalog && nativeKeeperAuth
+  ? createNativeRenewalService({
+      arkProvider: ark,
+      indexer,
+      network: netProfile.id,
+      keeperAuth: nativeKeeperAuth,
+      registrations: renewalStorage!.batchRegistrationRepository,
+      feeProvider: createNativeFeeProvider({
+        arkProvider: ark,
+        listFeeCoins: () => listIndexedNclCoins(deskScriptHex),
+        feeScript: deskScript,
+        feeAddress: deskScript.address(netProfile.hrp, client.serverKey).encode(),
+        feeIdentity: identity,
+      }),
+      renewalWindowS: nclRenewalWindowS,
+      onAlert: (alert) => {
+        void alertWebhook.send({
+          id: `${alert.kind}:${alert.occurredAt}`,
+          severity: alert.severity,
+          kind: alert.kind,
+          source: "desk",
+          network: netProfile.id,
+          message: alert.message,
+          occurredAt: alert.occurredAt,
+          details: alert.details ?? {},
+        });
+      },
+    })
+  : null;
+const nativeRunnerRenewals = nativeRenewalService
+  ? createNativeRunnerRenewalDeps(nativeRenewalService)
   : undefined;
 const nclRunner = nclCatalog
   ? new NclDeskRunner({
@@ -1396,6 +1443,7 @@ const nclRunner = nclCatalog
       submitNativeTx: (built) => submitNativeDeskTx(built, ark, identity),
       renew: renewals!.renew,
       reconcileRenewals: renewals!.reconcile,
+      ...(nativeRunnerRenewals ?? {}),
       fetchQuorumFixing: async (series) => {
         const expected: readonly [string, string, string] = [series.oraclePk, series.oracleB, series.oracleC];
         const res = await fetchNclQuorumFixing(

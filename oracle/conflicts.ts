@@ -19,7 +19,7 @@ export function openConflictLog(source: string | DatabaseSync) {
   return {
     has: (expiry: number) => lookup.get(expiry) !== undefined,
     record: (alert: EquivocationAlert) => insert.run(alert.expiry, JSON.stringify(alert)),
-    recent: () => recent.all().map(row => JSON.parse(String(row.report)) as EquivocationAlert),
+    recent: () => recent.all().map((row) => JSON.parse(String(row.report)) as EquivocationAlert),
     close: () => { if (owned) db.close(); },
   };
 }

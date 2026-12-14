@@ -4,7 +4,7 @@
  * Exercises Phases 3, 4, and 5 against disposable local `arkd v0.9.27` (`DOCKER_CONTEXT=colima-deriv-ci-*`):
  * - Process A (`desk-process.ts`): lending desk HTTP API, SQLite catalog, NclDeskRunner, authorized native keeper.
  * - Process B (`wallet-process.ts`): independent borrower wallet process with separate keys and position store.
- * - 3 local `OracleService` instances (`infra/`) polling live DIA Lasernet with pinned peers.
+ * - 3 local `createOracle` instances (`oracle/service.ts`) polling live DIA Lasernet with pinned peers.
  *
  * All synthetic keys, SQLite databases, and logs live exclusively in a disposable temp directory outside Git.
  */
@@ -40,12 +40,12 @@ import {
 import { seriesLongPayoff, seriesShortPayoff } from "@arkade-os/derivatives-pricing";
 import {
   createArkadeRenewalSubmitter,
-  createOracleService,
-  fetchPinnedDiaIntent,
-  fetchSeriesQuorumFixing,
   recoverSeriesRenewal,
   SeriesRenewalKeeper,
 } from "../../infra/index.ts";
+import { createOracle } from "../../oracle/service.ts";
+import { fetchPinnedDiaIntent } from "../../protocol/dia.ts";
+import { fetchSeriesQuorumFixing } from "../../settle/option-oracle.ts";
 import {
   collectBatchRegistrations,
   CSVMultisigTapscript,
@@ -285,12 +285,12 @@ const report: Record<string, unknown> = {
   },
 };
 
-const oracleServices: Awaited<ReturnType<typeof createOracleService>>[] = [];
+const oracleServices: Awaited<ReturnType<typeof createOracle>>[] = [];
 
 try {
-  // 1. Start 3 local pinned OracleService instances polling live DIA Lasernet with staggered peerWaitS.
+  // 1. Start 3 local pinned oracle instances polling live DIA Lasernet with staggered peerWaitS.
   const sharedPull = () => fetchPinnedDiaIntent().catch(() => null);
-  const oracleA = await createOracleService({
+  const oracleA = await createOracle({
     dataDir: oracleADir,
     port: oraclePortA,
     host: "127.0.0.1",
@@ -302,7 +302,7 @@ try {
     peerOracles: [],
     peerWaitS: 0,
   });
-  const oracleB = await createOracleService({
+  const oracleB = await createOracle({
     dataDir: oracleBDir,
     port: oraclePortB,
     host: "127.0.0.1",
@@ -317,7 +317,7 @@ try {
     ],
     peerWaitS: 4,
   });
-  const oracleC = await createOracleService({
+  const oracleC = await createOracle({
     dataDir: oracleCDir,
     port: oraclePortC,
     host: "127.0.0.1",

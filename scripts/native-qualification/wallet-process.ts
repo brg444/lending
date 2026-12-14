@@ -26,7 +26,7 @@ import {
   xOnly,
 } from "@arkade-os/derivatives-sdk";
 import { seriesLongPayoff } from "@arkade-os/derivatives-pricing";
-import { fetchSeriesQuorumFixing } from "../../infra/index.ts";
+import { fetchSeriesQuorumFixing } from "../../settle/option-oracle.ts";
 import {
   assertConnectSupportsSeriesApproval,
   verifyNativeLoanFundingApproval,

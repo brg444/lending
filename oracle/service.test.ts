@@ -4,12 +4,13 @@ import http from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { hex } from "@scure/base";
 
-import { centsOf, intentSigned, SCALE, type DiaIntent } from "../protocol/dia.ts";
+import { centsOf, intentSigned, localFeed, SCALE, type DiaIntent } from "../protocol/dia.ts";
 import { btcUsdFixDigest } from "../protocol/fixing.ts";
 import { bytesToHex, hexToBytes } from "../protocol/hex.ts";
 import { fetchNclQuorumFixing, parseOracleFixing, selectNclQuorumFixing } from "../settle/oracle.ts";
@@ -19,6 +20,7 @@ import {
   FIXING_GRACE_S,
   FIXING_HISTORY_S,
   openOracleStore,
+  OracleStore,
   pruneFixings,
   pruneSamples,
   SAMPLE_HISTORY_S,
@@ -144,6 +146,42 @@ test("SQLite WAL store uses WAL + synchronous=FULL, migrates legacy oracle.json 
     } finally {
       store.close();
     }
+
+    // Legacy `PRIMARY KEY (time, raw_key)` SQLite DB migrates in place so distinct nonces/signatures are preserved.
+    const legacyDbPath = path.join(dir, "legacy-samples.sqlite");
+    const rawDb = new DatabaseSync(legacyDbPath);
+    rawDb.exec(`
+      CREATE TABLE samples (
+        time INTEGER NOT NULL,
+        raw_key TEXT NOT NULL,
+        price TEXT NOT NULL,
+        raw TEXT,
+        nonce TEXT,
+        intent_expiry INTEGER,
+        sig TEXT,
+        PRIMARY KEY (time, raw_key)
+      );
+    `);
+    rawDb.prepare(`INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(1_795_593_012, "65000000000000000000000", "6500000", "65000000000000000000000", "22", 1_795_596_612, "aa".repeat(64));
+    rawDb.close();
+    const migrated = new OracleStore(legacyDbPath);
+    try {
+      assert.equal(
+        migrated.insertSample({
+          time: 1_795_593_012,
+          raw: "65000000000000000000000",
+          price: "6500000",
+          nonce: "11",
+          intentExpiry: 1_795_596_612,
+          sig: "bb".repeat(64),
+        }),
+        true,
+      );
+      assert.equal(migrated.chooseStrictSample(1_795_593_000, 60)?.nonce, "11");
+    } finally {
+      migrated.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -214,15 +252,19 @@ test("GET /api/fixing is strictly read-only, proactive finalizer commits canonic
   const expiry = 1_700_000_100;
   const oracleKey = secret(9);
   const oraclePk = schnorr.getPublicKey(oracleKey);
+  const feed = localFeed(secret(19), () => 9_950_000n);
+  const s1 = feed.sign(9_900_000n, expiry - 1);
+  const s2 = feed.sign(9_950_000n, expiry + 12);
   const seed = await openOracleStore(dir);
-  seed.insertSample(storedSample("9900000", expiry - 1));
-  seed.insertSample(storedSample("9950000", expiry + 12));
+  seed.insertSample({ price: "9900000", time: s1.time, raw: s1.price.toString(), nonce: s1.nonce.toString(), intentExpiry: s1.intentExpiry, sig: bytesToHex(s1.sig) });
+  seed.insertSample({ price: "9950000", time: s2.time, raw: s2.price.toString(), nonce: s2.nonce.toString(), intentExpiry: s2.intentExpiry, sig: bytesToHex(s2.sig) });
   seed.close();
 
   let clock = expiry + 59;
   const oracle = await createOracle({
     dataDir: dir,
     oracleKey,
+    diaKeys: [feed.key],
     finalizeEveryMs: 0,
     now: () => clock,
   });
@@ -247,7 +289,7 @@ test("GET /api/fixing is strictly read-only, proactive finalizer commits canonic
     assert.equal(schnorr.verify(hex.decode(String(first.json.oracleSig)), digest, oraclePk), true);
 
     await oracle.close();
-    restarted = await createOracle({ dataDir: dir, oracleKey, finalizeEveryMs: 0, now: () => clock });
+    restarted = await createOracle({ dataDir: dir, oracleKey, diaKeys: [feed.key], finalizeEveryMs: 0, now: () => clock });
     const afterRestart = await call(restarted.url, `/api/fixing?expiry=${expiry}`);
     assert.equal(afterRestart.status, 200);
     assert.deepEqual(afterRestart.json, first.json);
@@ -685,9 +727,26 @@ test("split-view attack: equivocating primary serving X to B and Y to C is detec
       [pkA, pkB, pkC],
     );
     assert.equal(qY, null, "no second quorum on Y can exist!");
+
+    // 5. Durable conflict lock: restarting C WITHOUT peers still blocks finalizeDue and returns 409!
+    await oracleC.close();
+    const restartedC = await createOracle({
+      dataDir: dirC,
+      oracleKey: keyC,
+      finalizeEveryMs: 0,
+      now: () => clock,
+    });
+    try {
+      await restartedC.ingestIntent(SAME_WINDOW_Y);
+      assert.equal(restartedC.finalizeDue(), 0);
+      assert.equal((await call(restartedC.url, `/api/fixing?expiry=${expiry}`)).status, 409);
+      assert.equal(((await call(restartedC.url, "/api/status")).json.equivocationAlerts as unknown[]).length, 1);
+    } finally {
+      await restartedC.close();
+    }
   } finally {
     await oracleB.close();
-    await oracleC.close();
+    await oracleC.close().catch(() => {});
     await new Promise<void>((r) => evilAForB.close(() => r()));
     await new Promise<void>((r) => evilAForC.close(() => r()));
     await rm(dirB, { recursive: true, force: true });

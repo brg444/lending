@@ -62,15 +62,25 @@ export function quoteNclOpen(input: {
   maxLoanCents?: bigint;
   /** Optional caller-pinned exact Rail A payout sats (e.g. matching a created Satora VHTLC). */
   pinnedPayoutAmount?: bigint;
+  /**
+   * Cent rounding mode for repayment/cap display:
+   * - `"truncate"` (default): preserves legacy V1 (`ncl_v1`) floor truncation behavior.
+   * - `"half_up"`: canonical `@arkade-os/derivatives-pricing` half-up rounding used by `series_native_v1`.
+   */
+  rounding?: "truncate" | "half_up";
   env: NclPricingEnv;
 }): { ok: true; quote: NclOpenQuoteCalc } | { ok: false; reason: string } {
   const { series, loanAmountCents } = input;
   const result = quoteSeriesOpen({ ...input, series: { ...series, kind: 0 }, env: deskPolicy(input.env) });
   if (!result.ok) return result;
 
+  const { kind, ...quote } = result.quote;
+  if (input.rounding === "half_up") {
+    return { ok: true, quote };
+  }
+
   // The V1 wallet truncates cents on both strikes. Its APR must use the
   // exact repayment it displays, even when native pricing rounds up.
-  const { kind, ...quote } = result.quote;
   const amount = (strike: bigint) => strike * quote.btcNotionalSats / SATS_PER_BTC;
   const repaymentAmountCents = amount(series.strike1);
   const capAmountCents = series.strike2 > 0n ? amount(series.strike2) : null;

@@ -32,6 +32,7 @@ import {
 } from "../infra/index.ts";
 import {
   collectBatchRegistrations,
+  DefaultVtxo,
   type ArkProvider,
   type BatchRegistrationRepository,
   type Identity,
@@ -39,6 +40,7 @@ import {
 } from "@arkade-os/sdk";
 
 import type { NclRegisteredSeries } from "./ncl-catalog.ts";
+import type { NclIndexedCoin } from "./ncl-runner.ts";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -291,6 +293,133 @@ export function createNativeRenewalService(opts: {
         proofTxId,
         indexer: opts.indexer,
       });
+    },
+  };
+}
+
+/**
+ * Parse and validate hot keeper credentials for `series_native_v1` renewals.
+ * Fails closed whenever native series issuance is enabled without a valid 32-byte keeper key.
+ */
+export function resolveNativeKeeperAuth(input: {
+  enableNativeSeries: boolean;
+  hasRegisteredNativeSeries?: boolean;
+  keeperKeyHex?: string;
+  keeperIdxRaw?: string;
+}): ReboardAuthSpec | null {
+  const rawKey = input.keeperKeyHex?.trim().toLowerCase() ?? "";
+  if (!rawKey) {
+    if (input.enableNativeSeries || input.hasRegisteredNativeSeries) {
+      throw new Error(
+        "native series servicing requires NCL_NATIVE_KEEPER_KEY (64-hex hot keeper secret) so renewals remain active",
+      );
+    }
+    return null;
+  }
+  if (!HEX64.test(rawKey)) {
+    throw new Error("NCL_NATIVE_KEEPER_KEY must be a 64-hex 32-byte secret key");
+  }
+  const idx = input.keeperIdxRaw?.trim() === "1" ? 1 : 0;
+  if (input.keeperIdxRaw !== undefined && input.keeperIdxRaw.trim() !== "" && input.keeperIdxRaw.trim() !== "0" && input.keeperIdxRaw.trim() !== "1") {
+    throw new Error(`NCL_NATIVE_KEEPER_IDX must be 0 or 1, got "${input.keeperIdxRaw}"`);
+  }
+  return { kind: "keeper", keeperIdx: idx, signer: hexToBytes(rawKey) };
+}
+
+/**
+ * Shared CEL intent-fee provider selecting a pure-Bitcoin VTXO from the configured fee wallet
+ * when the Operator's intent fee schedule evaluates > 0 sats.
+ */
+export function createNativeFeeProvider(opts: {
+  arkProvider: Pick<ArkProvider, "getInfo">;
+  listFeeCoins: () => Promise<readonly NclIndexedCoin[]>;
+  feeScript: DefaultVtxo.Script;
+  feeAddress: string;
+  feeIdentity: Pick<Identity, "sign" | "xOnlyPublicKey">;
+}): RenewalFeeProvider {
+  return async ({ candidates }) => {
+    const currentInfo = await opts.arkProvider.getInfo();
+    const baseFee = estimateReboardIntentFee({
+      intentFee: currentInfo.fees?.intentFee,
+      candidates,
+    });
+    if (baseFee <= 0n) return undefined;
+    const coins = await opts.listFeeCoins();
+    const pure = coins
+      .filter((c) => !c.assets?.length && BigInt(c.value) > baseFee)
+      .sort((a, b) => (BigInt(b.value) > BigInt(a.value) ? 1 : -1));
+    const coin = pure[0];
+    if (!coin) throw new Error(`keeper fee coin unavailable for required fee ${baseFee} sats`);
+    const feeCoin = {
+      txid: coin.txid,
+      vout: coin.vout,
+      value: BigInt(coin.value),
+      prevTx: coin.prevTx,
+      tapTree: opts.feeScript.encode(),
+      tapLeafScript: opts.feeScript.forfeit(),
+      expiresAt: coin.expiresAt,
+    };
+    const initialFee = estimateReboardIntentFee({
+      intentFee: currentInfo.fees?.intentFee,
+      candidates,
+      feeFunding: {
+        coin: feeCoin,
+        feeSats: baseFee,
+        changeAddress: opts.feeAddress,
+        changePkScript: opts.feeScript.pkScript,
+      },
+    });
+    const totalFee = initialFee > baseFee ? initialFee : baseFee;
+    if (BigInt(coin.value) < totalFee) {
+      throw new Error(`keeper fee coin ${coin.value} < total fee ${totalFee}`);
+    }
+    return {
+      coin: feeCoin,
+      feeSats: totalFee,
+      changeAddress: opts.feeAddress,
+      changePkScript: opts.feeScript.pkScript,
+      signer: opts.feeIdentity,
+    };
+  };
+}
+
+/**
+ * Shared `NclDeskRunner` native renewal and startup reconciliation callbacks.
+ * Used identically by `desk/main.ts` and `scripts/native-qualification/desk-process.ts`.
+ */
+export function createNativeRunnerRenewalDeps(nativeRenewal: NativeRenewalService): {
+  renewNative: (
+    series: NclRegisteredSeries,
+    bound: BoundSeries,
+    kind: "vault" | "mint_lane",
+    coins: readonly NclIndexedCoin[],
+    now: number,
+  ) => Promise<{ renewed: number; verificationPending: number; failed: number; urgentAlerts: number }>;
+  reconcileNativeRenewals: () => Promise<void>;
+} {
+  return {
+    renewNative: async (series, bound, kind, coins, now) => {
+      const candidates: RenewalCandidate[] = coins.map((c) => ({
+        seriesId: series.seriesId,
+        symbol: series.symbol,
+        kind,
+        outpointKey: c.outpointKey,
+        expiresAt: c.expiresAt ?? now + 3_600,
+        leg: {
+          script: kind === "vault" ? bound.vaultScript : bound.mintScript,
+          coin: {
+            txid: c.txid,
+            vout: c.vout,
+            value: BigInt(c.value),
+            prevTx: c.prevTx,
+            ...(c.assets?.length ? { assets: c.assets } : {}),
+          },
+        },
+      }));
+      return nativeRenewal.renewCandidates(candidates, now);
+    },
+    reconcileNativeRenewals: async () => {
+      await nativeRenewal.reconcilePending();
     },
   };
 }

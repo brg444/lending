@@ -20,6 +20,8 @@ import { bytesToHex, hexToBytes } from "../protocol/hex.ts";
 import type { AdminRole, DeskApiRequest } from "./api.ts";
 import { openNclCatalog, NCL_V1_PROGRAM_VERSION } from "./ncl-catalog.ts";
 import { createNclApiHandler, type NclDeskContext } from "./ncl-handler.ts";
+import { resolveNativeKeeperAuth } from "./ncl-native.ts";
+import { quoteNclOpen } from "./ncl-pricing.ts";
 import { NclDeskRunner } from "./ncl-runner.ts";
 import { RfqLimiter } from "./rate-limit.ts";
 
@@ -279,6 +281,12 @@ test("native series_native_v1 desk registration, direct-BTC quoting, pause-opens
       requireExplicitProgramVersion: true,
     });
     assert.equal(verifiedQuote.intentAddress, quoteBody.intent_address);
+    assert.equal(BigInt(quoteBody.repayment_amount_cents), verifiedQuote.repaymentAmountCents);
+    assert.equal(
+      quoteBody.cap_amount_cents ? BigInt(quoteBody.cap_amount_cents) : null,
+      verifiedQuote.capAmountCents,
+    );
+    assert.ok(Math.abs(quoteBody.simple_apr - Number(verifiedQuote.simpleApr.toFixed(6))) <= 1e-6);
 
     // 4. Pause new openings: refuses new opens (409) while cashless exit AND native runner fills/renewals stay enabled!
     const pauseRes = await enabledHandler(
@@ -444,4 +452,43 @@ test("native series_native_v1 desk registration, direct-BTC quoting, pause-opens
     catalog.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("native rounding policy matches half-up verifier while preserving V1 truncation and keeper fail-closed guard", () => {
+  const series = { strike1: 4_000_000n, strike2: 8_000_000n, expiry: 1_806_048_000n };
+  const env = { nowSec: Number(series.expiry) - 30 * 86_400, spotCents: 6_000_000, vol: 0.55, fundingRate: 0.05 };
+  const v1 = quoteNclOpen({ series, loanAmountCents: 25_001n, payoutRail: "btc", env, rounding: "truncate" });
+  const native = quoteNclOpen({ series, loanAmountCents: 25_001n, payoutRail: "btc", env, rounding: "half_up" });
+  assert.equal(v1.ok, true);
+  assert.equal(native.ok, true);
+  if (!v1.ok || !native.ok) throw new Error("unexpected quote failure");
+  assert.equal(v1.quote.btcNotionalSats, native.quote.btcNotionalSats);
+  // Half-up rounds up whenever remainder >= 50,000,000 sats while V1 truncates.
+  assert.ok(native.quote.repaymentAmountCents >= v1.quote.repaymentAmountCents);
+  assert.equal(
+    native.quote.repaymentAmountCents,
+    (series.strike1 * native.quote.btcNotionalSats + 50_000_000n) / 100_000_000n,
+  );
+  assert.equal(
+    native.quote.capAmountCents,
+    (series.strike2 * native.quote.btcNotionalSats + 50_000_000n) / 100_000_000n,
+  );
+
+  // Fail-closed startup guard: enabling native issuance OR carrying registered native series without a keeper key MUST throw.
+  assert.throws(
+    () => resolveNativeKeeperAuth({ enableNativeSeries: true }),
+    /NCL_NATIVE_KEEPER_KEY/,
+  );
+  assert.throws(
+    () => resolveNativeKeeperAuth({ enableNativeSeries: false, hasRegisteredNativeSeries: true }),
+    /NCL_NATIVE_KEEPER_KEY/,
+  );
+  assert.equal(resolveNativeKeeperAuth({ enableNativeSeries: false, hasRegisteredNativeSeries: false }), null);
+  const auth = resolveNativeKeeperAuth({
+    enableNativeSeries: true,
+    keeperKeyHex: "ab".repeat(32),
+    keeperIdxRaw: "1",
+  });
+  assert.equal(auth?.kind, "keeper");
+  if (auth?.kind === "keeper") assert.equal(auth.keeperIdx, 1);
 });

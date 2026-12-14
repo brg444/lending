@@ -14,12 +14,7 @@ import {
   payoutVtxo,
   xOnly,
 } from "@arkade-os/derivatives-sdk";
-import {
-  estimateReboardIntentFee,
-  fetchSeriesQuorumFixing,
-  type RenewalCandidate,
-  type RenewalFeeProvider,
-} from "../../infra/index.ts";
+import { fetchSeriesQuorumFixing } from "../../settle/option-oracle.ts";
 import {
   CSVMultisigTapscript,
   networks,
@@ -34,7 +29,9 @@ import { openNclCatalog } from "../../desk/ncl-catalog.ts";
 import { createNclApiHandler } from "../../desk/ncl-handler.ts";
 import {
   bindNativeRegisteredSeries,
+  createNativeFeeProvider,
   createNativeRenewalService,
+  createNativeRunnerRenewalDeps,
   isNativeSeries,
   submitNativeDeskTx,
   verifyNativeRegisteredSeriesLive,
@@ -102,58 +99,13 @@ const keeperFeeAddress = keeperFeeScript.address(hrp, operatorKey).encode();
 const catalog = await openNclCatalog(dataDir);
 const regStore = openRegistrationSqlite(path.join(dataDir, "native-renewals.sqlite"));
 
-const feeProvider: RenewalFeeProvider = async ({ candidates }) => {
-  const currentInfo = await ark.getInfo();
-  const baseFee = estimateReboardIntentFee({
-    intentFee: currentInfo.fees?.intentFee,
-    candidates,
-  });
-  if (baseFee <= 0n) return undefined;
-  const coins = await listIndexedCoinsWithPrevTx(indexer, keeperFeeScriptHex);
-  const pure = coins
-    .filter((c) => !c.assets?.length && BigInt(c.value) > baseFee)
-    .sort((a, b) => (BigInt(b.value) > BigInt(a.value) ? 1 : -1));
-  const coin = pure[0];
-  if (!coin) throw new Error(`keeper fee coin unavailable for required fee ${baseFee} sats`);
-  // Re-evaluate CEL fee including the trailing fee input itself (and its change output).
-  const initialFee = estimateReboardIntentFee({
-    intentFee: currentInfo.fees?.intentFee,
-    candidates,
-    feeFunding: {
-      coin: {
-        txid: coin.txid,
-        vout: coin.vout,
-        value: BigInt(coin.value),
-        prevTx: coin.prevTx,
-        tapTree: keeperFeeScript.encode(),
-        tapLeafScript: keeperFeeScript.forfeit(),
-        expiresAt: coin.expiresAt,
-      },
-      feeSats: baseFee,
-      changeAddress: keeperFeeAddress,
-      changePkScript: keeperFeeScript.pkScript,
-    },
-  });
-  const totalFee = initialFee > baseFee ? initialFee : baseFee;
-  if (BigInt(coin.value) < totalFee) {
-    throw new Error(`keeper fee coin ${coin.value} < total fee ${totalFee}`);
-  }
-  return {
-    coin: {
-      txid: coin.txid,
-      vout: coin.vout,
-      value: BigInt(coin.value),
-      prevTx: coin.prevTx,
-      tapTree: keeperFeeScript.encode(),
-      tapLeafScript: keeperFeeScript.forfeit(),
-      expiresAt: coin.expiresAt,
-    },
-    feeSats: totalFee,
-    changeAddress: keeperFeeAddress,
-    changePkScript: keeperFeeScript.pkScript,
-    signer: keeperFeeIdentity,
-  };
-};
+const feeProvider = createNativeFeeProvider({
+  arkProvider: ark,
+  listFeeCoins: () => listIndexedCoinsWithPrevTx(indexer, keeperFeeScriptHex),
+  feeScript: keeperFeeScript,
+  feeAddress: keeperFeeAddress,
+  feeIdentity: keeperFeeIdentity,
+});
 
 const nativeRenewal = createNativeRenewalService({
   arkProvider: ark,
@@ -166,6 +118,7 @@ const nativeRenewal = createNativeRenewalService({
   batchSize: 4,
   urgentWindowS: 600,
 });
+const nativeRunnerRenewals = createNativeRunnerRenewalDeps(nativeRenewal);
 
 const alerts: unknown[] = [];
 
@@ -200,29 +153,7 @@ const runner = new NclDeskRunner({
   renew: async () => {
     throw new Error("V1 permissionless renewer MUST NOT be invoked during native regtest qualification");
   },
-  renewNative: async (series, bound, kind, coins, now) => {
-    const candidates: RenewalCandidate[] = coins.map((c) => ({
-      seriesId: series.seriesId,
-      symbol: series.symbol,
-      kind,
-      outpointKey: c.outpointKey,
-      expiresAt: c.expiresAt ?? now + 3_600,
-      leg: {
-        script: kind === "vault" ? bound.vaultScript : bound.mintScript,
-        coin: {
-          txid: c.txid,
-          vout: c.vout,
-          value: BigInt(c.value),
-          prevTx: c.prevTx,
-          ...(c.assets?.length ? { assets: c.assets } : {}),
-        },
-      },
-    }));
-    return nativeRenewal.renewCandidates(candidates, now);
-  },
-  reconcileNativeRenewals: async () => {
-    await nativeRenewal.reconcilePending();
-  },
+  ...nativeRunnerRenewals,
   fetchQuorumFixing: async (series) => {
     if (!oracleUrls.some(Boolean)) return null;
     const expected: [string, string, string] = [series.oraclePk, series.oracleB, series.oracleC];
@@ -370,23 +301,6 @@ const server = http.createServer(async (req, res) => {
         ? rawCoins.filter((c) => !c.assets?.length)
         : rawCoins.filter((c) => c.assets?.some((a) => a.assetId === series.controlAssetId && a.amount === 1n));
       const now = Math.floor(Date.now() / 1000);
-      const candidates: RenewalCandidate[] = coins.map((c) => ({
-        seriesId: series.seriesId,
-        symbol: series.symbol,
-        kind: body.kind,
-        outpointKey: c.outpointKey,
-        expiresAt: c.expiresAt ?? now + 3_600,
-        leg: {
-          script: body.kind === "vault" ? bound.vaultScript : bound.mintScript,
-          coin: {
-            txid: c.txid,
-            vout: c.vout,
-            value: BigInt(c.value),
-            prevTx: c.prevTx,
-            ...(c.assets?.length ? { assets: c.assets } : {}),
-          },
-        },
-      }));
       const svc = body.disableFeeProvider
         ? createNativeRenewalService({
             arkProvider: ark,
@@ -398,11 +312,11 @@ const server = http.createServer(async (req, res) => {
             batchSize: 4,
           })
         : nativeRenewal;
-      const result = await svc.renewCandidates(candidates, now);
+      const result = await createNativeRunnerRenewalDeps(svc).renewNative(series, bound, body.kind, coins, now);
       return sendJson(res, 200, {
         ...result,
         statuses: svc.keeper.allStatuses(),
-        candidates: candidates.map((c) => c.outpointKey),
+        candidates: coins.map((c) => c.outpointKey),
       });
     }
     if (method === "POST" && parsed.pathname === "/_test/reconcile") {

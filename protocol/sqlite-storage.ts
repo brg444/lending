@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import {
+  SQLiteBatchRegistrationRepository,
   SQLiteContractRepository,
   SQLiteIntentRepository,
   SQLiteWalletRepository,
@@ -66,5 +67,6 @@ export async function openSqliteStorage(dataDir: string, name = "arkade.sqlite")
     walletRepository: new SQLiteWalletRepository(executor),
     contractRepository: new SQLiteContractRepository(executor),
     intentRepository: new SQLiteIntentRepository(executor),
+    batchRegistrationRepository: new SQLiteBatchRegistrationRepository(executor),
   };
 }

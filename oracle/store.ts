@@ -17,8 +17,8 @@ export type StoredSample = {
 
 /** Samples older than this are dropped. A day of one-minute prints. */
 export const SAMPLE_HISTORY_S = 24 * 60 * 60;
-/** Fixings older than this are pruned (7 days > 24h OptionVault voidAfter). */
-export const FIXING_HISTORY_S = 7 * 24 * 60 * 60;
+/** Fixings older than this are pruned (40 days > 30-day emergency recovery delay). */
+export const FIXING_HISTORY_S = 40 * 24 * 60 * 60;
 /** Fallback wait past `expiry + expiryLag` if DIA hasn't emitted a post-window print yet. */
 export const FIXING_GRACE_S = 30;
 
@@ -170,7 +170,7 @@ function rowToFixing(row: FixingRow): StoredFixing {
  */
 export class OracleStore {
   readonly file: string;
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
   private closed = false;
 
   private readonly stmtInsertSample: StatementSync;
@@ -179,6 +179,7 @@ export class OracleStore {
   private readonly stmtSampleCount: StatementSync;
   private readonly stmtHasSampleAfter: StatementSync;
   private readonly stmtChooseStrictSample: StatementSync;
+  private readonly stmtWindowSamples: StatementSync;
   private readonly stmtDueCandidates: StatementSync;
   private readonly stmtGetFixing: StatementSync;
   private readonly stmtInsertFixing: StatementSync;
@@ -198,12 +199,14 @@ export class OracleStore {
       CREATE TABLE IF NOT EXISTS samples (
         time INTEGER NOT NULL,
         raw_key TEXT NOT NULL,
+        nonce_key TEXT NOT NULL DEFAULT '',
+        sig_key TEXT NOT NULL DEFAULT '',
         price TEXT NOT NULL,
         raw TEXT,
         nonce TEXT,
         intent_expiry INTEGER,
         sig TEXT,
-        PRIMARY KEY (time, raw_key)
+        PRIMARY KEY (time, raw_key, nonce_key, sig_key)
       );
       CREATE INDEX IF NOT EXISTS idx_samples_time ON samples(time);
 
@@ -219,21 +222,48 @@ export class OracleStore {
       );
     `);
 
+    const sampleCols = this.db.prepare(`PRAGMA table_info(samples)`).all() as unknown as { name: string }[];
+    const colNames = new Set(sampleCols.map((c) => c.name));
+    if (!colNames.has("nonce_key") || !colNames.has("sig_key")) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE samples_v2 (
+          time INTEGER NOT NULL,
+          raw_key TEXT NOT NULL,
+          nonce_key TEXT NOT NULL DEFAULT '',
+          sig_key TEXT NOT NULL DEFAULT '',
+          price TEXT NOT NULL,
+          raw TEXT,
+          nonce TEXT,
+          intent_expiry INTEGER,
+          sig TEXT,
+          PRIMARY KEY (time, raw_key, nonce_key, sig_key)
+        );
+        INSERT OR IGNORE INTO samples_v2 (time, raw_key, nonce_key, sig_key, price, raw, nonce, intent_expiry, sig)
+        SELECT time, raw_key, COALESCE(nonce, ''), LOWER(COALESCE(sig, '')), price, raw, nonce, intent_expiry, sig
+        FROM samples;
+        DROP TABLE samples;
+        ALTER TABLE samples_v2 RENAME TO samples;
+        CREATE INDEX IF NOT EXISTS idx_samples_time ON samples(time);
+        COMMIT;
+      `);
+    }
+
     this.stmtInsertSample = this.db.prepare(
-      `INSERT OR IGNORE INTO samples (time, raw_key, price, raw, nonce, intent_expiry, sig)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO samples (time, raw_key, nonce_key, sig_key, price, raw, nonce, intent_expiry, sig)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     this.stmtGetSamples = this.db.prepare(
       `SELECT price, time, raw, nonce, intent_expiry, sig
        FROM samples
        WHERE time >= ? AND time <= ?
-       ORDER BY time DESC, raw_key DESC
+       ORDER BY time DESC, raw_key DESC, LENGTH(nonce_key) DESC, nonce_key DESC
        LIMIT ?`,
     );
     this.stmtLatestSample = this.db.prepare(
       `SELECT price, time, raw, nonce, intent_expiry, sig
        FROM samples
-       ORDER BY time DESC, raw_key DESC
+       ORDER BY time DESC, raw_key DESC, LENGTH(nonce_key) DESC, nonce_key DESC
        LIMIT 1`,
     );
     this.stmtSampleCount = this.db.prepare(`SELECT COUNT(*) AS count FROM samples`);
@@ -243,8 +273,16 @@ export class OracleStore {
        FROM samples
        WHERE time >= ? AND time <= ?
          AND raw IS NOT NULL AND nonce IS NOT NULL AND intent_expiry IS NOT NULL AND sig IS NOT NULL
-       ORDER BY time DESC, raw_key DESC
+       ORDER BY time DESC, raw_key DESC, LENGTH(nonce_key) ASC, nonce_key ASC, sig_key ASC
        LIMIT 1`,
+    );
+    this.stmtWindowSamples = this.db.prepare(
+      `SELECT price, time, raw, nonce, intent_expiry, sig
+       FROM samples
+       WHERE time >= ? AND time <= ?
+         AND raw IS NOT NULL AND nonce IS NOT NULL AND intent_expiry IS NOT NULL AND sig IS NOT NULL
+       ORDER BY time DESC, raw_key DESC, LENGTH(nonce_key) ASC, nonce_key ASC, sig_key ASC
+       LIMIT 64`,
     );
     this.stmtDueCandidates = this.db.prepare(
       `SELECT DISTINCT (time - (time % CAST(? AS INTEGER))) AS expiry
@@ -293,6 +331,8 @@ export class OracleStore {
     const res = this.stmtInsertSample.run(
       sample.time,
       sample.raw ?? sample.price,
+      sample.nonce ?? "",
+      sample.sig?.toLowerCase() ?? "",
       sample.price,
       sample.raw ?? null,
       sample.nonce ?? null,
@@ -324,6 +364,11 @@ export class OracleStore {
   chooseStrictSample(expiry: number, expiryLag: number): StoredSample | null {
     const row = this.stmtChooseStrictSample.get(expiry, expiry + expiryLag) as unknown as SampleRow | undefined;
     return row ? rowToSample(row) : null;
+  }
+
+  windowSamples(expiry: number, expiryLag: number): StoredSample[] {
+    const rows = this.stmtWindowSamples.all(expiry, expiry + expiryLag) as unknown as SampleRow[];
+    return rows.map(rowToSample);
   }
 
   dueCandidateExpiries(now: number, expiryLag: number, gridS: number): number[] {

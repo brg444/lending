@@ -11,7 +11,10 @@ import {
 } from "@arkade-os/derivatives-sdk";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 
-import { createOracleService, fetchPinnedDiaIntent, openOracleStore, parseOracleFixing } from "./index.ts";
+import { createOracle } from "../oracle/service.ts";
+import { openOracleStore } from "../oracle/store.ts";
+import { parseOracleFixing } from "../settle/option-oracle.ts";
+import { fetchPinnedDiaIntent } from "./dia.ts";
 
 const expiry = 1806048000;
 const feed = localDiaFeed(new Uint8Array(32).fill(2), () => 6500000n);
@@ -72,12 +75,12 @@ test("a persisted high-S observation cannot be signed, served or replace a commi
   const store = await openOracleStore(dataDir);
   store.insertSample(row);
   store.close();
-  const oracle = await createOracleService(options);
+  const oracle = await createOracle(options);
   try {
     const url = oracle.url + "/api/fixing?expiry=" + expiry;
     assert.equal((await fetch(url)).status, 404);
     await assert.rejects(oracle.ingestIntent(high), /dia signature/);
-    assert.deepEqual((await (await fetch(oracle.url + "/api/samples?expiry=" + expiry)).json() as {samples: unknown[]}).samples, []);
+    assert.deepEqual((await (await fetch(oracle.url + "/api/samples?expiry=" + expiry)).json() as { samples: unknown[] }).samples, []);
     await oracle.ingestIntent(low);
     const response = await (await fetch(url)).json() as Record<string, unknown>;
     assert.ok(parseOracleFixing(response, oracle.oraclePkHex!, [feed.key], expiry));
@@ -89,7 +92,7 @@ test("a persisted high-S observation cannot be signed, served or replace a commi
   const old = new DatabaseSync(path.join(dataDir, "oracle.sqlite"));
   old.prepare("UPDATE fixings SET sig = ? WHERE expiry = ?").run(row.sig, expiry);
   old.close();
-  const restarted = await createOracleService({ ...options, now: () => expiry + 500 });
+  const restarted = await createOracle({ ...options, now: () => expiry + 500 });
   try {
     await restarted.ingestIntent(low);
     assert.equal((await fetch(restarted.url + "/api/fixing?expiry=" + expiry)).status, 409);

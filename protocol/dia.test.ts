@@ -105,7 +105,7 @@ test("only the registry boundary canonicalizes high-S, and builders verify both 
     assert.equal(diaKeyIndex({ ...sample, sig: high }), -1);
     const fixing = { ...normalized, time: BigInt(sample.time), intentExpiry: BigInt(sample.intentExpiry) };
     assert.equal(resolveDiaKey(fixing), BigInt(i));
-    assert.throws(() => resolveDiaKey({ ...fixing, diaKey: BigInt(1-i) }), /key mismatch/);
+    assert.throws(() => resolveDiaKey({ ...fixing, diaKey: BigInt(1-i) }), /does not match/);
     assert.throws(() => resolveDiaKey({ ...fixing, sig: high, diaKey: BigInt(i) }), /pinned/);
     assert.throws(() => resolveDiaKey({ ...fixing, price: fixing.price + 1n }), /pinned/);
     assert.throws(() => resolveDiaKey({ ...fixing, time: 2n ** 54n }), /unsafe/);

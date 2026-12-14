@@ -1827,6 +1827,7 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         maxCollateralSats: ctx.maxCollateralSats ?? Q_MAX,
         maxLoanCents: ctx.maxLoanCents,
         pinnedPayoutAmount,
+        rounding: isNativeSeries(series) ? "half_up" : "truncate",
         env: market.env,
       });
       if (!priced.ok) {
