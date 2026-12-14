@@ -57,11 +57,11 @@ packages:
     engines: {node: '>=22.12.0'}
 
   '@arkade-os/derivatives-contracts@file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz':
-    resolution: {integrity: sha512-jbSCSZcWUXRbt2Cm6+tvjSsf/7C5fkswECZPWodBVSRO2Qh3SsBTPBtUJxGvy28GHfunzgvnxrDzJ66XU1jtgQ==, tarball: file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz}
+    resolution: {integrity: sha512-p8UxAY3DjeMphRloJlXcEhtDgBFWtjUTrZBNs70/JFzzlWZ+i98Z7Bse3ot0LVRV0LzxZlPZT1VizClGaRB25g==, tarball: file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz}
     version: 0.1.0
 
   '@arkade-os/derivatives-infra@file:vendor/arkade-os-derivatives-infra-0.1.0.tgz':
-    resolution: {integrity: sha512-DEqsGeVql3GkOCowCuZfiHWDZhfmj8qAuP2ZT6sxBzYKrTyX6oG+cjWUyABOT9mTP+2Gw58MuMJ8AU3j0QZCUA==, tarball: file:vendor/arkade-os-derivatives-infra-0.1.0.tgz}
+    resolution: {integrity: sha512-ssSq/ahKJ+k5Df6Jt9Bkp3k+FrLZfmWblPhw1Gr2+bv8agEjbd/YQMdcjoHCmKZMNAmXpx1pT84imW4CkZYwew==, tarball: file:vendor/arkade-os-derivatives-infra-0.1.0.tgz}
     version: 0.1.0
 
   '@arkade-os/derivatives-pricing@file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz':
@@ -69,7 +69,7 @@ packages:
     version: 0.1.0
 
   '@arkade-os/derivatives-sdk@file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz':
-    resolution: {integrity: sha512-MMW2OQwJ44l+Xpih9tyNJNRWBMP0rGNn3LE3Jrhn+1N7k+sb+5xRApAHMDdUOYNUe+7lS0vmlqoxPrRvVXCHVA==, tarball: file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz}
+    resolution: {integrity: sha512-nLQsZARicmSWAhsNvZIbbalt5je4HfTN0DyCa34r9lg50khkR39NFERS2Ly+taj2jHil85DNSp2uQKuXooQC9A==, tarball: file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz}
     version: 0.1.0
 
   '@arkade-os/sdk@0.5.22':
