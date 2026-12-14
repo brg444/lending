@@ -57,11 +57,11 @@ packages:
     engines: {node: '>=22.12.0'}
 
   '@arkade-os/derivatives-contracts@file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz':
-    resolution: {integrity: sha512-RQbHUor00bO7cccAGW30LUuJmori3oxfTlzn1tafk9BTkhM0hGiA4qpkKCiNxFn4Jz7XypTHKz3r7S1BPYLFAg==, tarball: file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz}
+    resolution: {integrity: sha512-jbSCSZcWUXRbt2Cm6+tvjSsf/7C5fkswECZPWodBVSRO2Qh3SsBTPBtUJxGvy28GHfunzgvnxrDzJ66XU1jtgQ==, tarball: file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz}
     version: 0.1.0
 
   '@arkade-os/derivatives-infra@file:vendor/arkade-os-derivatives-infra-0.1.0.tgz':
-    resolution: {integrity: sha512-Mb3tM1s5JWwEgju0WIX2UGSLCTMeNas1hBs4vFlAnbfOS34NJwPNkYe8trbGA8UWvNwkKobwhpoSguPyBtLMdQ==, tarball: file:vendor/arkade-os-derivatives-infra-0.1.0.tgz}
+    resolution: {integrity: sha512-DEqsGeVql3GkOCowCuZfiHWDZhfmj8qAuP2ZT6sxBzYKrTyX6oG+cjWUyABOT9mTP+2Gw58MuMJ8AU3j0QZCUA==, tarball: file:vendor/arkade-os-derivatives-infra-0.1.0.tgz}
     version: 0.1.0
 
   '@arkade-os/derivatives-pricing@file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz':
@@ -69,7 +69,7 @@ packages:
     version: 0.1.0
 
   '@arkade-os/derivatives-sdk@file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz':
-    resolution: {integrity: sha512-UWX/DMuqwDUqRRd9fEtWDilZ0W1lURnpE3RxEQ1JwX2uvBrcRUtLl1hd1HLMIUpnxmWCyGzuS3SXSi3STRY5ow==, tarball: file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz}
+    resolution: {integrity: sha512-MMW2OQwJ44l+Xpih9tyNJNRWBMP0rGNn3LE3Jrhn+1N7k+sb+5xRApAHMDdUOYNUe+7lS0vmlqoxPrRvVXCHVA==, tarball: file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz}
     version: 0.1.0
 
   '@arkade-os/sdk@0.5.22':
@@ -236,7 +236,6 @@ snapshots:
 
   '@arkade-os/derivatives-infra@file:vendor/arkade-os-derivatives-infra-0.1.0.tgz(@arkade-os/compiler@0.1.0)':
     dependencies:
-      '@arkade-os/derivatives-contracts': file:vendor/arkade-os-derivatives-contracts-0.1.0.tgz
       '@arkade-os/derivatives-pricing': file:vendor/arkade-os-derivatives-pricing-0.1.0.tgz
       '@arkade-os/derivatives-sdk': file:vendor/arkade-os-derivatives-sdk-0.1.0.tgz(@arkade-os/compiler@0.1.0)
       '@arkade-os/sdk': 0.5.22(@arkade-os/compiler@0.1.0)

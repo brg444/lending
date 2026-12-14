@@ -25,7 +25,7 @@ import {
   estimateReboardIntentFee,
   recoverSeriesRenewal,
   SeriesRenewalKeeper,
-  type AlertWebhook,
+  type AlertSink,
   type RenewalCandidate,
   type RenewalFeeProvider,
   type RenewalRoundReceipt,
@@ -214,7 +214,7 @@ export function createNativeRenewalService(opts: {
   batchSize?: number;
   urgentWindowS?: number;
   roundTimeoutMs?: number;
-  alertWebhook?: AlertWebhook;
+  onAlert?: AlertSink;
 }): NativeRenewalService {
   const keeper = new SeriesRenewalKeeper({
     auth: opts.keeperAuth,
@@ -224,7 +224,7 @@ export function createNativeRenewalService(opts: {
     urgentWindowS: opts.urgentWindowS,
     network: opts.network,
     source: "lending-native-keeper",
-    alertWebhook: opts.alertWebhook,
+    onAlert: opts.onAlert,
   });
 
   const submit = createArkadeRenewalSubmitter({
