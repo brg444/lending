@@ -1,6 +1,6 @@
 import type { CSVMultisigTapscript } from "@arkade-os/sdk";
 
-import { DUST_SATS } from "../protocol/constants.ts";
+import { DUST_SATS, EXIT } from "../protocol/constants.ts";
 import type { Built, SignedSpend } from "../protocol/cospend.ts";
 import { FIX_EXPIRY_LAG } from "../protocol/fixing.ts";
 import { hexToBytes } from "../protocol/hex.ts";
@@ -30,6 +30,20 @@ import {
   type NclRegisteredSeries,
 } from "./ncl-catalog.ts";
 import { bindRegisteredSeries } from "./ncl-handler.ts";
+import {
+  bindNativeExitIntentForQuote,
+  bindNativeOpenIntentForQuote,
+  bindNativeRegisteredSeries,
+  buildSeriesAtomicOpen,
+  buildSeriesExitFill,
+  buildSeriesVaultBurn,
+  buildSeriesVaultMerge,
+  buildSeriesVaultRedeem,
+  CARRIER_SATS,
+  isNativeSeries,
+  type BoundSeries,
+  type BuiltOffchainTx,
+} from "./ncl-native.ts";
 
 export const NCL_DEFAULT_RENEWAL_WINDOW_S = 3 * 86_400; // 3 days (zero-fee on mainnet <= 2,505,216s and Mutinynet <= 518,656s)
 export const NCL_DEFAULT_REBOARD_BATCH_SIZE = 4;
@@ -75,6 +89,7 @@ export type NclRunnerDeps = {
   serverKey: Uint8Array;
   emulatorKey: Uint8Array;
   hrp: string;
+  exitDelayS?: bigint;
   deskPkScript: Uint8Array;
   checkpoint: CSVMultisigTapscript.Type;
   /** Seconds before batch expiry to trigger renewal. Defaults to 3 days (`NCL_DEFAULT_RENEWAL_WINDOW_S`). */
@@ -98,9 +113,20 @@ export type NclRunnerDeps = {
   toDeskSignedSpend: (coin: NclIndexedCoin) => SignedSpend & { expiresAt?: number };
   /** Submit a built covenant transaction (`emulator.signTx` + `ark.submitTx` + `ark.finalizeTx`) and return `arkTxid`. */
   submitCovenantTx: (built: Built) => Promise<string>;
+  /** Submit a native single-operator-key (`series_native_v1`) offchain transaction directly to `arkd`. */
+  submitNativeTx?: (built: BuiltOffchainTx) => Promise<string>;
   /** Only count a batch after both the commitment and the replacements are verified. */
   renew: RenewNcl;
   reconcileRenewals?: () => Promise<void>;
+  /** Authorized keeper renewal for native (`series_native_v1`) vault coins and mint lanes. */
+  renewNative?: (
+    series: NclRegisteredSeries,
+    bound: BoundSeries,
+    kind: "vault" | "mint_lane",
+    coins: readonly NclIndexedCoin[],
+    now: number,
+  ) => Promise<{ renewed: number; verificationPending: number; failed: number; urgentAlerts: number }>;
+  reconcileNativeRenewals?: () => Promise<void>;
   /** Fetch a verified 2-of-3 oracle fixing quorum for a matured series (enables automated `redeemShort`). */
   fetchQuorumFixing?: (series: NclRegisteredSeries) => Promise<NclQuorumFixing | null>;
   /** Skip VTXO runway checks in offline unit tests only. */
@@ -222,6 +248,7 @@ export class NclDeskRunner {
   private readonly deps: NclRunnerDeps;
   private readonly lanePool: NclLanePool;
   private readonly boundCache = new Map<string, BoundNclSeries>();
+  private readonly nativeBoundCache = new Map<string, BoundSeries>();
   private readonly reboardCooldown = new Map<string, number>();
   private readonly renewalTelemetry = new Map<string, NclRenewalCoinTelemetry>();
   private readonly redemptionTelemetry = new Map<string, NclRedemptionTelemetry>();
@@ -250,6 +277,19 @@ export class NclDeskRunner {
     if (!cached) {
       cached = bindRegisteredSeries(series, this.deps);
       this.boundCache.set(series.seriesId, cached);
+    }
+    return cached;
+  }
+
+  private boundNativeSeries(series: NclRegisteredSeries): BoundSeries {
+    let cached = this.nativeBoundCache.get(series.seriesId);
+    if (!cached) {
+      cached = bindNativeRegisteredSeries(series, {
+        serverKey: this.deps.serverKey,
+        hrp: this.deps.hrp,
+        exitDelay: this.deps.exitDelayS ?? EXIT,
+      });
+      this.nativeBoundCache.set(series.seriesId, cached);
     }
     return cached;
   }
@@ -375,9 +415,11 @@ export class NclDeskRunner {
 
     const intentCoins = await this.deps.listScriptCoins(quote.intentPkScript);
     const collateral = BigInt(quote.btcNotionalSats);
+    const native = isNativeSeries(series);
+    const requiredIntentSats = native ? collateral + CARRIER_SATS : collateral;
     const minExpiry = quote.minCoinExpiry ?? 0;
     const intentCoin = intentCoins.find(
-      (c) => isPureBtcCoin(c) && BigInt(c.value) >= collateral && (minExpiry <= 0 || (c.expiresAt ?? 0) >= minExpiry),
+      (c) => isPureBtcCoin(c) && BigInt(c.value) >= requiredIntentSats && (minExpiry <= 0 || (c.expiresAt ?? 0) >= minExpiry),
     );
     if (!intentCoin) return false;
 
@@ -433,24 +475,7 @@ export class NclDeskRunner {
 
     let succeeded = false;
     try {
-      const bound = this.boundSeries(series);
       const payoutAmount = BigInt(quote.payoutAmount);
-      const boundIntent = bindNclOpenIntent({
-        userPk: hexToBytes(quote.userPk),
-        userPayoutKey: hexToBytes(quote.userPayoutKey),
-        series: bound,
-        payoutPkScript: hexToBytes(quote.payoutPkScript),
-        collateral,
-        ...(quote.payoutRail === "btc"
-          ? { payoutAmount }
-          : { payoutAssetId: quote.payoutAssetId!, payoutAssetAmount: payoutAmount }),
-        deadline: BigInt(quote.deadline),
-        serverKey: this.deps.serverKey,
-        emulatorKey: this.deps.emulatorKey,
-        exit: BigInt(quote.exitDelay),
-        hrp: this.deps.hrp,
-      });
-
       const mmSpends: (SignedSpend & { expiresAt?: number })[] = [];
       const mmChangeOutputs: { script: Uint8Array; amount: bigint }[] = [];
       let mmPayoutAssetInputs: { mmSpendIndex: number; amount: bigint }[] | undefined;
@@ -458,8 +483,8 @@ export class NclDeskRunner {
       const pickedKeys: string[] = [];
 
       if (quote.payoutRail === "btc") {
-        // MM funds: payoutAmount (vout 2) + userLongCarrier (NCL_CARRIER_SATS, vout 3) + shortCarrier (NCL_CARRIER_SATS, vout 4)
-        const neededSats = payoutAmount + NCL_CARRIER_SATS * 2n;
+        // V1 MM funds payout + userLongCarrier + shortCarrier; Native borrower funds Long carrier, so MM funds payout + shortCarrier only.
+        const neededSats = payoutAmount + (native ? CARRIER_SATS : NCL_CARRIER_SATS * 2n);
         const eligibleDeskCoins = minExpiry > 0
           ? deskCoins.filter((c) => (c.expiresAt ?? 0) >= minExpiry)
           : deskCoins;
@@ -487,6 +512,10 @@ export class NclDeskRunner {
           mmChangeOutputs.push({ script: this.deps.deskPkScript, amount: selected.change });
         }
       } else {
+        if (native) {
+          recordOpenFailure("usd payout rail disabled on native pilot");
+          return false;
+        }
         const assetSel = selectAssetCoins(deskCoins, quote.payoutAssetId!, payoutAmount, spentDeskCoins);
         if (!assetSel) {
           recordOpenFailure("desk usd float short");
@@ -552,23 +581,70 @@ export class NclDeskRunner {
         }
       }
 
-      const built = buildNclAtomicOpen({
-        series: bound,
-        controlAssetId: series.controlAssetId,
-        mintLaneCoin,
-        openIntent: boundIntent,
-        intentCoin,
-        mmSpends,
-        mmShortPkScript: this.deps.deskPkScript,
-        mmChangeOutputs,
-        ...(mmPayoutAssetInputs ? { mmPayoutAssetInputs } : {}),
-        ...(mmPayoutAssetChange ? { mmPayoutAssetChange } : {}),
-        nowSec: now,
-        skipRunwayCheck: this.deps.skipRunwayCheck,
-        checkpoint: this.deps.checkpoint,
-      });
-
-      const txid = await this.deps.submitCovenantTx(built);
+      let txid: string;
+      if (native) {
+        if (!this.deps.submitNativeTx) throw new Error("native offchain submitter not configured");
+        const nativeSeries = this.boundNativeSeries(series);
+        const nativeIntent = bindNativeOpenIntentForQuote({
+          userPk: hexToBytes(quote.userPk),
+          userPayoutKey: hexToBytes(quote.userPayoutKey),
+          series: nativeSeries,
+          payoutPkScript: hexToBytes(quote.payoutPkScript),
+          collateral,
+          payoutAmount,
+          deadline: BigInt(quote.deadline),
+          serverKey: this.deps.serverKey,
+          exitDelay: BigInt(quote.exitDelay),
+          hrp: this.deps.hrp,
+        });
+        const built = buildSeriesAtomicOpen({
+          series: nativeSeries,
+          controlAssetId: series.controlAssetId,
+          mintLaneCoin,
+          openIntent: nativeIntent,
+          intentCoin,
+          mmSpends,
+          mmShortPkScript: this.deps.deskPkScript,
+          mmChangeOutputs,
+          nowSec: now,
+          skipRunwayCheck: this.deps.skipRunwayCheck,
+          checkpoint: this.deps.checkpoint,
+        });
+        txid = await this.deps.submitNativeTx(built);
+      } else {
+        const bound = this.boundSeries(series);
+        const boundIntent = bindNclOpenIntent({
+          userPk: hexToBytes(quote.userPk),
+          userPayoutKey: hexToBytes(quote.userPayoutKey),
+          series: bound,
+          payoutPkScript: hexToBytes(quote.payoutPkScript),
+          collateral,
+          ...(quote.payoutRail === "btc"
+            ? { payoutAmount }
+            : { payoutAssetId: quote.payoutAssetId!, payoutAssetAmount: payoutAmount }),
+          deadline: BigInt(quote.deadline),
+          serverKey: this.deps.serverKey,
+          emulatorKey: this.deps.emulatorKey,
+          exit: BigInt(quote.exitDelay),
+          hrp: this.deps.hrp,
+        });
+        const built = buildNclAtomicOpen({
+          series: bound,
+          controlAssetId: series.controlAssetId,
+          mintLaneCoin,
+          openIntent: boundIntent,
+          intentCoin,
+          mmSpends,
+          mmShortPkScript: this.deps.deskPkScript,
+          mmChangeOutputs,
+          ...(mmPayoutAssetInputs ? { mmPayoutAssetInputs } : {}),
+          ...(mmPayoutAssetChange ? { mmPayoutAssetChange } : {}),
+          nowSec: now,
+          skipRunwayCheck: this.deps.skipRunwayCheck,
+          checkpoint: this.deps.checkpoint,
+        });
+        txid = await this.deps.submitCovenantTx(built);
+      }
       for (const k of pickedKeys) spentDeskCoins.add(k);
       this.deps.catalog.markOpenQuote(quote.quoteId, "filled", txid);
       this.deps.catalog.markQuoteEventOutcome(quote.quoteId, "filled", txid);
@@ -697,31 +773,54 @@ export class NclDeskRunner {
     }
 
     try {
-      const boundExit = bindNclExitIntent({
-        userPk: hexToBytes(quote.userPk),
-        userPayoutKey: hexToBytes(quote.userPayoutKey),
-        minBtcOut: btcOutSats,
-        deadline: BigInt(quote.deadline),
-        serverKey: this.deps.serverKey,
-        emulatorKey: this.deps.emulatorKey,
-        exit: BigInt(quote.exitDelay),
-        hrp: this.deps.hrp,
-      });
-
       const mmChangeOutputs = selected.change > 0n
         ? [{ script: this.deps.deskPkScript, amount: selected.change }]
         : [];
-      const built = buildNclExitFill({
-        exitIntent: boundExit,
-        intentCoin,
-        mmSpends: selected.coins.map((c) => this.deps.toDeskSignedSpend(c)),
-        btcOutSats,
-        mmTokenPkScript: this.deps.deskPkScript,
-        mmChangeOutputs,
-        checkpoint: this.deps.checkpoint,
-      });
-
-      const txid = await this.deps.submitCovenantTx(built);
+      let txid: string;
+      if (isNativeSeries(series)) {
+        if (!this.deps.submitNativeTx) throw new Error("native offchain submitter not configured");
+        const nativeExit = bindNativeExitIntentForQuote({
+          userPk: hexToBytes(quote.userPk),
+          userPayoutKey: hexToBytes(quote.userPayoutKey),
+          minBtcOut: btcOutSats,
+          deadline: BigInt(quote.deadline),
+          serverKey: this.deps.serverKey,
+          exitDelay: BigInt(quote.exitDelay),
+          hrp: this.deps.hrp,
+        });
+        const built = buildSeriesExitFill({
+          exitIntent: nativeExit,
+          intentCoin,
+          mmSpends: selected.coins.map((c) => this.deps.toDeskSignedSpend(c)),
+          btcOutSats,
+          mmTokenPkScript: this.deps.deskPkScript,
+          mmChangeOutputs,
+          expectedAssets: [{ assetId: series.longAssetId, amount: reqLong }],
+          checkpoint: this.deps.checkpoint,
+        });
+        txid = await this.deps.submitNativeTx(built);
+      } else {
+        const boundExit = bindNclExitIntent({
+          userPk: hexToBytes(quote.userPk),
+          userPayoutKey: hexToBytes(quote.userPayoutKey),
+          minBtcOut: btcOutSats,
+          deadline: BigInt(quote.deadline),
+          serverKey: this.deps.serverKey,
+          emulatorKey: this.deps.emulatorKey,
+          exit: BigInt(quote.exitDelay),
+          hrp: this.deps.hrp,
+        });
+        const built = buildNclExitFill({
+          exitIntent: boundExit,
+          intentCoin,
+          mmSpends: selected.coins.map((c) => this.deps.toDeskSignedSpend(c)),
+          btcOutSats,
+          mmTokenPkScript: this.deps.deskPkScript,
+          mmChangeOutputs,
+          checkpoint: this.deps.checkpoint,
+        });
+        txid = await this.deps.submitCovenantTx(built);
+      }
       for (const c of selected.coins) spentDeskCoins.add(c.outpointKey);
       this.deps.catalog.markExitQuote(quote.quoteId, "filled", txid);
       this.deps.catalog.markQuoteEventOutcome(quote.quoteId, "filled", txid);
@@ -800,20 +899,39 @@ export class NclDeskRunner {
       }
 
       try {
-        const bound = this.boundSeries(series);
-        const built = buildNclVaultBurn({
-          series: bound,
-          vaultCoin,
-          tokenSpends: [this.deps.toDeskSignedSpend(longCoin), this.deps.toDeskSignedSpend(shortCoin)],
-          longInputs: [{ tokenSpendIndex: 0, amount: longAmt }],
-          shortInputs: [{ tokenSpendIndex: 1, amount: shortAmt }],
-          ...(passthroughAssets.length > 0 ? { passthroughAssets } : {}),
-          burnQty,
-          recipientPkScript: this.deps.deskPkScript,
-          tokenChangePkScript: this.deps.deskPkScript,
-          checkpoint: this.deps.checkpoint,
-        });
-        const txid = await this.deps.submitCovenantTx(built);
+        let txid: string;
+        if (isNativeSeries(series)) {
+          if (!this.deps.submitNativeTx) throw new Error("native offchain submitter not configured");
+          const nativeSeries = this.boundNativeSeries(series);
+          const built = buildSeriesVaultBurn({
+            series: nativeSeries,
+            vaultCoin,
+            tokenSpends: [this.deps.toDeskSignedSpend(longCoin), this.deps.toDeskSignedSpend(shortCoin)],
+            longInputs: [{ tokenSpendIndex: 0, amount: longAmt }],
+            shortInputs: [{ tokenSpendIndex: 1, amount: shortAmt }],
+            ...(passthroughAssets.length > 0 ? { passthroughAssets } : {}),
+            burnQty,
+            recipientPkScript: this.deps.deskPkScript,
+            tokenChangePkScript: this.deps.deskPkScript,
+            checkpoint: this.deps.checkpoint,
+          });
+          txid = await this.deps.submitNativeTx(built);
+        } else {
+          const bound = this.boundSeries(series);
+          const built = buildNclVaultBurn({
+            series: bound,
+            vaultCoin,
+            tokenSpends: [this.deps.toDeskSignedSpend(longCoin), this.deps.toDeskSignedSpend(shortCoin)],
+            longInputs: [{ tokenSpendIndex: 0, amount: longAmt }],
+            shortInputs: [{ tokenSpendIndex: 1, amount: shortAmt }],
+            ...(passthroughAssets.length > 0 ? { passthroughAssets } : {}),
+            burnQty,
+            recipientPkScript: this.deps.deskPkScript,
+            tokenChangePkScript: this.deps.deskPkScript,
+            checkpoint: this.deps.checkpoint,
+          });
+          txid = await this.deps.submitCovenantTx(built);
+        }
         this.deps.catalog.recordQuoteEvent({
           occurredAt: this.nowSec(),
           eventType: "burn",
@@ -960,7 +1078,9 @@ export class NclDeskRunner {
     }
     this.clearOperationalAlert(`quorum_missing:${series.seriesId}`);
 
-    const bound = this.boundSeries(series);
+    const native = isNativeSeries(series);
+    const nativeBound = native ? this.boundNativeSeries(series) : null;
+    const bound = native ? null : this.boundSeries(series);
     const loadVaultCoins = async () =>
       (await this.deps.listScriptCoins(series.vaultPkScriptHex))
         .filter((c) => isPureBtcCoin(c) && BigInt(c.value) > DUST_SATS)
@@ -982,13 +1102,25 @@ export class NclDeskRunner {
     });
     for (let merges = 0; merges < 4 && vaultCoins.length >= 2 && BigInt(vaultCoins[0]!.value) < largestDesiredPayout; merges++) {
       try {
-        const mergeBuilt = buildNclVaultMerge({
-          series: bound,
-          coinA: vaultCoins[0]!,
-          coinB: vaultCoins[1]!,
-          checkpoint: this.deps.checkpoint,
-        });
-        const mergeTxid = await this.deps.submitCovenantTx(mergeBuilt);
+        let mergeTxid: string;
+        if (native) {
+          if (!this.deps.submitNativeTx) throw new Error("native offchain submitter not configured");
+          const mergeBuilt = buildSeriesVaultMerge({
+            series: nativeBound!,
+            coinA: vaultCoins[0]!,
+            coinB: vaultCoins[1]!,
+            checkpoint: this.deps.checkpoint,
+          });
+          mergeTxid = await this.deps.submitNativeTx(mergeBuilt);
+        } else {
+          const mergeBuilt = buildNclVaultMerge({
+            series: bound!,
+            coinA: vaultCoins[0]!,
+            coinB: vaultCoins[1]!,
+            checkpoint: this.deps.checkpoint,
+          });
+          mergeTxid = await this.deps.submitCovenantTx(mergeBuilt);
+        }
         this.log(`ncl vault merge series=${series.symbol} txid=${mergeTxid}`);
         vaultCoins = await loadVaultCoins();
       } catch (err) {
@@ -1029,29 +1161,57 @@ export class NclDeskRunner {
       if (payout <= 0n) continue;
 
       try {
-        const built = buildNclVaultRedeem({
-          series: bound,
-          side: "short",
-          vaultCoin,
-          tokenSpends: [this.deps.toDeskSignedSpend(shortCoin)],
-          tokenInputs: [{ tokenSpendIndex: 0, amount: shortAmt }],
-          burnQty,
-          fixing: {
-            price: quorum.fixing.price,
-            time: BigInt(quorum.fixing.time),
-            nonce: quorum.fixing.nonce,
-            intentExpiry: BigInt(quorum.fixing.intentExpiry),
-            sig: quorum.fixing.sig,
-          },
-          quorum: [
-            { idx: quorum.oracleIdx1, sig: quorum.oracleSig1 },
-            { idx: quorum.oracleIdx2, sig: quorum.oracleSig2 },
-          ],
-          recipientPkScript: this.deps.deskPkScript,
-          tokenChangePkScript: this.deps.deskPkScript,
-          checkpoint: this.deps.checkpoint,
-        });
-        const txid = await this.deps.submitCovenantTx(built);
+        let txid: string;
+        if (native) {
+          if (!this.deps.submitNativeTx) throw new Error("native offchain submitter not configured");
+          const built = buildSeriesVaultRedeem({
+            series: nativeBound!,
+            side: "short",
+            vaultCoin,
+            tokenSpends: [this.deps.toDeskSignedSpend(shortCoin)],
+            tokenInputs: [{ tokenSpendIndex: 0, amount: shortAmt }],
+            burnQty,
+            fixing: {
+              price: quorum.fixing.price,
+              time: BigInt(quorum.fixing.time),
+              nonce: quorum.fixing.nonce,
+              intentExpiry: BigInt(quorum.fixing.intentExpiry),
+              sig: quorum.fixing.sig,
+            },
+            quorum: [
+              { idx: quorum.oracleIdx1, sig: quorum.oracleSig1 },
+              { idx: quorum.oracleIdx2, sig: quorum.oracleSig2 },
+            ],
+            recipientPkScript: this.deps.deskPkScript,
+            tokenChangePkScript: this.deps.deskPkScript,
+            checkpoint: this.deps.checkpoint,
+          });
+          txid = await this.deps.submitNativeTx(built);
+        } else {
+          const built = buildNclVaultRedeem({
+            series: bound!,
+            side: "short",
+            vaultCoin,
+            tokenSpends: [this.deps.toDeskSignedSpend(shortCoin)],
+            tokenInputs: [{ tokenSpendIndex: 0, amount: shortAmt }],
+            burnQty,
+            fixing: {
+              price: quorum.fixing.price,
+              time: BigInt(quorum.fixing.time),
+              nonce: quorum.fixing.nonce,
+              intentExpiry: BigInt(quorum.fixing.intentExpiry),
+              sig: quorum.fixing.sig,
+            },
+            quorum: [
+              { idx: quorum.oracleIdx1, sig: quorum.oracleSig1 },
+              { idx: quorum.oracleIdx2, sig: quorum.oracleSig2 },
+            ],
+            recipientPkScript: this.deps.deskPkScript,
+            tokenChangePkScript: this.deps.deskPkScript,
+            checkpoint: this.deps.checkpoint,
+          });
+          txid = await this.deps.submitCovenantTx(built);
+        }
         this.deps.catalog.insertRedemption({
           txid,
           seriesId: series.seriesId,
@@ -1186,6 +1346,7 @@ export class NclDeskRunner {
    */
   async renewExpiringSeriesVtxos(now = this.nowSec()): Promise<{ renewedCoins: number; urgentAlerts: number }> {
     await this.deps.reconcileRenewals?.();
+    await this.deps.reconcileNativeRenewals?.();
     const renewalWindowS = this.deps.renewalWindowS ?? NCL_DEFAULT_RENEWAL_WINDOW_S;
     const batchSize = this.deps.maxReboardBatchSize ?? NCL_DEFAULT_REBOARD_BATCH_SIZE;
     if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 16) throw Error("invalid keeper batch size");
@@ -1208,6 +1369,30 @@ export class NclDeskRunner {
     let renewedCoins = 0;
     let urgentAlerts = 0;
     for (const series of allSeries) {
+      if (isNativeSeries(series)) {
+        if (!this.deps.renewNative) continue;
+        const nativeBound = this.boundNativeSeries(series);
+        const vaults = (await this.deps.listScriptCoins(series.vaultPkScriptHex)).filter(
+          (v) => isPureBtcCoin(v) && v.expiresAt != null,
+        );
+        if (vaults.length > 0) {
+          const res = await this.deps.renewNative(series, nativeBound, "vault", vaults, now);
+          renewedCoins += res.renewed;
+          urgentAlerts += res.urgentAlerts;
+        }
+        if (series.active && Number(series.expiry) > now) {
+          const lanes = (await this.deps.listScriptCoins(series.mintPkScriptHex)).filter(
+            (l) => coinAssetAmount(l, series.controlAssetId) === 1n && l.expiresAt != null,
+          );
+          if (lanes.length > 0) {
+            const res = await this.deps.renewNative(series, nativeBound, "mint_lane", lanes, now);
+            renewedCoins += res.renewed;
+            urgentAlerts += res.urgentAlerts;
+          }
+        }
+        continue;
+      }
+
       const bound = this.boundSeries(series);
       const vaultLegs: NclReboardLeg[] = [];
       const vaultKeys: string[] = [];

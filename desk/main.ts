@@ -88,6 +88,11 @@ import {
   type NclSeriesInventory,
 } from "./ncl-handler.ts";
 import {
+  isNativeSeries,
+  submitNativeDeskTx,
+  verifyNativeRegisteredSeriesLive,
+} from "./ncl-native.ts";
+import {
   NCL_DEFAULT_RENEWAL_WINDOW_S,
   NclDeskRunner,
   type NclIndexedCoin,
@@ -1314,6 +1319,7 @@ async function checkNclQuotingHealth(): Promise<void> {
   });
 }
 
+const nclEnableNativeSeries = process.env.NCL_ENABLE_NATIVE_SERIES === "1";
 const renewals = nclCatalog
   ? nclRenewals(client, (await openSqliteStorage(path.join(dataDir, "renewals"), netProfile.id + ".sqlite")).intentRepository)
   : undefined;
@@ -1324,6 +1330,7 @@ const nclRunner = nclCatalog
       serverKey: client.serverKey,
       emulatorKey: client.emulatorKey!,
       hrp: netProfile.hrp,
+      exitDelayS: netProfile.exit,
       deskPkScript: deskScript.pkScript,
       checkpoint: client.checkpoint,
       renewalWindowS: nclRenewalWindowS,
@@ -1386,6 +1393,7 @@ const nclRunner = nclCatalog
         }
         return txid;
       },
+      submitNativeTx: (built) => submitNativeDeskTx(built, ark, identity),
       renew: renewals!.renew,
       reconcileRenewals: renewals!.reconcile,
       fetchQuorumFixing: async (series) => {
@@ -1414,6 +1422,7 @@ const handleNclApi = nclCatalog
       emulatorKey: client.emulatorKey!,
       defaultBackupPkA: nclBackupPkA,
       defaultBackupPkB: nclBackupPkB,
+      enableNativeSeries: nclEnableNativeSeries,
       usdAssetId: nclUsdAssetId,
       usdDecimals: nclUsdDecimals,
       fundingRate,
@@ -1632,46 +1641,51 @@ const handleNclApi = nclCatalog
         };
       },
       verifySeriesLive: async (series) => {
-        const audit = await verifyNclSeriesLive({
-          indexer: {
-            getVirtualTx: async (txid) => {
-              const res = await indexer.getVirtualTxs([txid]);
-              const raw = virtualTxsById(res.txs ?? []).get(txid.toLowerCase());
-              return raw ? Transaction.fromPSBT(base64.decode(raw)) : null;
-            },
-            getLiveControlHolders: async (controlAssetId) => {
-              const holders: { txid: string; vout: number; pkScriptHex: string; amount: bigint }[] = [];
-              let pageIdx = 1;
-              for (;;) {
-                const url = `${arkUrl.replace(/\/+$/, "")}/v1/indexer/vtxos?assetIds=${encodeURIComponent(controlAssetId)}&spendableOnly=true&page.size=200&page.index=${pageIdx}`;
-                const httpRes = await fetch(url, { signal: AbortSignal.timeout(8_000) });
-                if (!httpRes.ok) {
-                  throw new Error(`indexer control-asset query failed (${httpRes.status})`);
-                }
-                const body = (await httpRes.json()) as {
-                  vtxos?: { outpoint?: { txid?: string; vout?: number }; script?: string; assets?: { assetId?: string; amount?: string | number }[] }[];
-                  page?: { current?: number; next?: number; total?: number };
-                };
-                for (const v of body.vtxos ?? []) {
-                  for (const a of v.assets ?? []) {
-                    if (a.assetId?.toLowerCase() === controlAssetId.toLowerCase()) {
-                      holders.push({
-                        txid: String(v.outpoint?.txid ?? ""),
-                        vout: Number(v.outpoint?.vout ?? 0),
-                        pkScriptHex: String(v.script ?? "").toLowerCase(),
-                        amount: BigInt(a.amount ?? 0),
-                      });
-                    }
+        const liveIndexer = {
+          getVirtualTx: async (txid: string) => {
+            const res = await indexer.getVirtualTxs([txid]);
+            const raw = virtualTxsById(res.txs ?? []).get(txid.toLowerCase());
+            return raw ? Transaction.fromPSBT(base64.decode(raw)) : null;
+          },
+          getLiveControlHolders: async (controlAssetId: string) => {
+            const holders: { txid: string; vout: number; pkScriptHex: string; amount: bigint }[] = [];
+            let pageIdx = 1;
+            for (;;) {
+              const url = `${arkUrl.replace(/\/+$/, "")}/v1/indexer/vtxos?asset_ids=${encodeURIComponent(controlAssetId)}&spendable_only=true&page.size=200&page.index=${pageIdx}`;
+              const httpRes = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+              if (!httpRes.ok) {
+                throw new Error(`indexer control-asset query failed (${httpRes.status})`);
+              }
+              const body = (await httpRes.json()) as {
+                vtxos?: { outpoint?: { txid?: string; vout?: number }; script?: string; assets?: { assetId?: string; amount?: string | number }[] }[];
+                page?: { current?: number; next?: number; total?: number };
+              };
+              for (const v of body.vtxos ?? []) {
+                for (const a of v.assets ?? []) {
+                  if (a.assetId?.toLowerCase() === controlAssetId.toLowerCase()) {
+                    holders.push({
+                      txid: String(v.outpoint?.txid ?? ""),
+                      vout: Number(v.outpoint?.vout ?? 0),
+                      pkScriptHex: String(v.script ?? "").toLowerCase(),
+                      amount: BigInt(a.amount ?? 0),
+                    });
                   }
                 }
-                const current = Number(body.page?.current ?? pageIdx);
-                const total = Number(body.page?.total ?? pageIdx);
-                if (!(current < total) || pageIdx >= 100) break;
-                pageIdx = Number(body.page?.next ?? pageIdx + 1);
               }
-              return holders;
-            },
+              const current = Number(body.page?.current ?? pageIdx);
+              const total = Number(body.page?.total ?? pageIdx);
+              if (!(current < total) || pageIdx >= 100) break;
+              pageIdx = Number(body.page?.next ?? pageIdx + 1);
+            }
+            return holders;
           },
+        };
+        if (isNativeSeries(series)) {
+          const audit = await verifyNativeRegisteredSeriesLive({ series, indexer: liveIndexer });
+          return { ok: audit.ok, errors: audit.errors };
+        }
+        const audit = await verifyNclSeriesLive({
+          indexer: liveIndexer,
           genesisTxid: series.genesisTxid,
           placeholderBurnTxid: series.placeholderBurnTxid,
           bindTxids: series.bindTxids,

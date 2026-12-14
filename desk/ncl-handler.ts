@@ -41,6 +41,13 @@ import {
   type NclRegisteredSeries,
 } from "./ncl-catalog.ts";
 import {
+  bindNativeExitIntentForQuote,
+  bindNativeOpenIntentForQuote,
+  bindNativeRegisteredSeries,
+  CARRIER_SATS,
+  isNativeSeries,
+} from "./ncl-native.ts";
+import {
   priceNclSeriesIndicative,
   quoteNclExit,
   quoteNclOpen,
@@ -249,6 +256,8 @@ export type NclDeskContext = {
   emulatorKey: Uint8Array;
   defaultBackupPkA: string;
   defaultBackupPkB: string;
+  defaultKeeperPkA?: string;
+  defaultKeeperPkB?: string;
   /** Native series issuance (`series_native_v1`) stays disabled by default until explicitly opted in. */
   enableNativeSeries?: boolean;
   /** Optional native Arkade USD AssetId for Rail B loan payouts and USD early repayment. */
@@ -370,6 +379,7 @@ function serializeSeries(
 ) {
   return {
     program_version: s.programVersion ?? NCL_V1_PROGRAM_VERSION,
+    ...(isNativeSeries(s) ? { kind: 0 } : {}),
     series_id: s.seriesId,
     symbol: s.symbol,
     network: s.network,
@@ -398,6 +408,14 @@ function serializeSeries(
       backup_pk_b: s.backupPkB,
       delay_s: s.emergencyDelay,
     },
+    ...(isNativeSeries(s) && s.keeperPkA && s.keeperPkB
+      ? {
+          keepers: {
+            keeper_pk_a: s.keeperPkA,
+            keeper_pk_b: s.keeperPkB,
+          },
+        }
+      : {}),
     audit: {
       genesis_txid: s.genesisTxid,
       placeholder_burn_txid: s.placeholderBurnTxid,
@@ -439,6 +457,9 @@ function openQuoteView(row: NclOpenQuoteRow, mmId: string, series: NclRegistered
     payout_rail: row.payoutRail,
     loan_amount_cents: row.loanAmountCents,
     btc_notional_sats: row.btcNotionalSats,
+    ...((row.programVersion ?? series?.programVersion) === NATIVE_SERIES_PROGRAM_VERSION
+      ? { required_funding_sats: (BigInt(row.btcNotionalSats) + CARRIER_SATS).toString() }
+      : {}),
     payout_amount: row.payoutAmount,
     payout_sats_equivalent: row.payoutSatsEquivalent,
     payout_asset_id: row.payoutAssetId,
@@ -618,6 +639,8 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       lcUser === series.oracleB.toLowerCase()
       || lcUser === series.oracleC.toLowerCase()
       || lcUser === series.backupPkB.toLowerCase()
+      || (series.keeperPkA && lcUser === series.keeperPkA.toLowerCase())
+      || (series.keeperPkB && lcUser === series.keeperPkB.toLowerCase())
     ) {
       return false;
     }
@@ -678,11 +701,13 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       const now = nowSec();
       const includeExpired = searchParams.get("include_expired") === "1" || searchParams.get("include_expired") === "true";
       const includePaused = includeExpired || searchParams.get("include_paused") === "1" || searchParams.get("include_paused") === "true";
-      const rows = ctx.catalog.listSeries({
-        activeOnly: !includeExpired,
-        acceptingOpensOnly: !includePaused,
-        ...(includeExpired ? {} : { nowSec: now }),
-      });
+      const rows = ctx.catalog
+        .listSeries({
+          activeOnly: !includeExpired,
+          acceptingOpensOnly: !includePaused,
+          ...(includeExpired ? {} : { nowSec: now }),
+        })
+        .filter((s) => includePaused || ctx.enableNativeSeries || !isNativeSeries(s));
 
       let spotCents: number | null = null;
       let surface: SurfacePoint[] = [];
@@ -812,9 +837,6 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (programVersion === NATIVE_SERIES_PROGRAM_VERSION && !ctx.enableNativeSeries) {
         return { status: 403, body: { error: "native series issuance disabled" } };
       }
-      if (programVersion !== NCL_V1_PROGRAM_VERSION) {
-        return { status: 400, body: { error: "use native series registration for series_native_v1" } };
-      }
 
       const strike1 = parsePositiveBigInt(body.strike1);
       const strike2 = parseNonNegativeBigInt(body.strike2 ?? 0);
@@ -832,6 +854,12 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       const oracleC = typeof body.oracle_c === "string" ? body.oracle_c.trim().toLowerCase() : "";
       const backupPkA = typeof body.backup_pk_a === "string" ? body.backup_pk_a.trim().toLowerCase() : ctx.defaultBackupPkA.toLowerCase();
       const backupPkB = typeof body.backup_pk_b === "string" ? body.backup_pk_b.trim().toLowerCase() : ctx.defaultBackupPkB.toLowerCase();
+      const keeperPkA = typeof body.keeper_pk_a === "string"
+        ? body.keeper_pk_a.trim().toLowerCase()
+        : (ctx.defaultKeeperPkA?.toLowerCase() ?? "");
+      const keeperPkB = typeof body.keeper_pk_b === "string"
+        ? body.keeper_pk_b.trim().toLowerCase()
+        : (ctx.defaultKeeperPkB?.toLowerCase() ?? "");
       const emergencyDelay = body.emergency_delay !== undefined
         ? Number(body.emergency_delay)
         : Number(NCL_MIN_EMERGENCY_DELAY_S);
@@ -861,31 +889,91 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (backupPkA === backupPkB) {
         return { status: 400, body: { error: "backup_pk_a and backup_pk_b must be distinct" } };
       }
+      if (programVersion === NATIVE_SERIES_PROGRAM_VERSION) {
+        if (![keeperPkA, keeperPkB].every((k) => HEX64.test(k) && parseXOnlyPubkey(k))) {
+          return { status: 400, body: { error: "invalid keeper_pk_a or keeper_pk_b" } };
+        }
+        if (keeperPkA === keeperPkB) {
+          return { status: 400, body: { error: "keeper_pk_a and keeper_pk_b must be distinct" } };
+        }
+      }
       if (!Number.isInteger(emergencyDelay) || emergencyDelay < 512) {
         return { status: 400, body: { error: "invalid emergency_delay" } };
       }
 
       let seriesId: string;
       let symbol: string;
-      let bound: BoundNclSeries;
+      let boundAssetIds: { controlAssetId: string; longAssetId: string; shortAssetId: string };
+      let vaultAddress: string;
+      let mintAddress: string;
+      let vaultPkScript: Uint8Array;
+      let mintPkScript: Uint8Array;
       try {
         seriesId = nclSeriesId({ network: ctx.network, strike1, strike2, expiry });
         symbol = formatNclSeriesSymbol({ strike1, strike2, expiry });
-        bound = bindNclSeries({
-          strike1,
-          strike2,
-          expiry,
-          genesisTxid,
-          oraclePk: hexToBytes(oraclePk),
-          oracleBPk: hexToBytes(oracleB),
-          oracleCPk: hexToBytes(oracleC),
-          backupPkA: hexToBytes(backupPkA),
-          backupPkB: hexToBytes(backupPkB),
-          emergencyDelay: BigInt(emergencyDelay),
-          serverKey: ctx.serverKey,
-          emulatorKey: ctx.emulatorKey,
-          hrp: ctx.hrp,
-        });
+        if (programVersion === NATIVE_SERIES_PROGRAM_VERSION) {
+          const nativeBound = bindNativeRegisteredSeries(
+            {
+              programVersion,
+              seriesId,
+              symbol,
+              network: ctx.network,
+              strike1,
+              strike2,
+              expiry,
+              genesisTxid,
+              placeholderBurnTxid,
+              bindTxids,
+              genesisVaultPkScriptHex,
+              controlAssetId: "",
+              longAssetId: "",
+              shortAssetId: "",
+              vaultAddress: "",
+              mintAddress: "",
+              vaultPkScriptHex: "",
+              mintPkScriptHex: "",
+              laneCount: bindTxids.length,
+              oraclePk,
+              oracleB,
+              oracleC,
+              backupPkA,
+              backupPkB,
+              keeperPkA,
+              keeperPkB,
+              emergencyDelay,
+              active: true,
+              acceptingOpens: true,
+              createdAt: nowSec(),
+            },
+            { serverKey: ctx.serverKey, hrp: ctx.hrp, exitDelay },
+          );
+          boundAssetIds = nativeBound.assetIds;
+          vaultAddress = nativeBound.vaultAddress;
+          mintAddress = nativeBound.mintAddress;
+          vaultPkScript = nativeBound.vaultPkScript;
+          mintPkScript = nativeBound.mintPkScript;
+        } else {
+          const bound: BoundNclSeries = bindNclSeries({
+            strike1,
+            strike2,
+            expiry,
+            genesisTxid,
+            oraclePk: hexToBytes(oraclePk),
+            oracleBPk: hexToBytes(oracleB),
+            oracleCPk: hexToBytes(oracleC),
+            backupPkA: hexToBytes(backupPkA),
+            backupPkB: hexToBytes(backupPkB),
+            emergencyDelay: BigInt(emergencyDelay),
+            serverKey: ctx.serverKey,
+            emulatorKey: ctx.emulatorKey,
+            hrp: ctx.hrp,
+          });
+          boundAssetIds = bound.assetIds;
+          vaultAddress = bound.vaultAddress;
+          mintAddress = bound.mintAddress;
+          vaultPkScript = bound.vaultPkScript;
+          mintPkScript = bound.mintPkScript;
+        }
       } catch (err) {
         return { status: 400, body: { error: err instanceof Error ? err.message : "invalid series params" } };
       }
@@ -902,19 +990,20 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         placeholderBurnTxid,
         bindTxids,
         genesisVaultPkScriptHex,
-        controlAssetId: bound.assetIds.controlAssetId,
-        longAssetId: bound.assetIds.longAssetId,
-        shortAssetId: bound.assetIds.shortAssetId,
-        vaultAddress: bound.vaultAddress,
-        mintAddress: bound.mintAddress,
-        vaultPkScriptHex: bytesToHex(bound.vaultPkScript),
-        mintPkScriptHex: bytesToHex(bound.mintPkScript),
+        controlAssetId: boundAssetIds.controlAssetId,
+        longAssetId: boundAssetIds.longAssetId,
+        shortAssetId: boundAssetIds.shortAssetId,
+        vaultAddress,
+        mintAddress,
+        vaultPkScriptHex: bytesToHex(vaultPkScript),
+        mintPkScriptHex: bytesToHex(mintPkScript),
         laneCount: bindTxids.length,
         oraclePk,
         oracleB,
         oracleC,
         backupPkA,
         backupPkB,
+        ...(programVersion === NATIVE_SERIES_PROGRAM_VERSION ? { keeperPkA, keeperPkB } : {}),
         emergencyDelay,
         active: body.active !== false,
         acceptingOpens: body.accepting_opens !== false,
@@ -1669,6 +1758,9 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       if (!series.acceptingOpens) {
         return recordRefusal(now, 409, "series paused", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
       }
+      if (isNativeSeries(series) && !ctx.enableNativeSeries) {
+        return recordRefusal(now, 403, "native series issuance disabled", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
+      }
       if (Number(series.expiry) - now < ctx.minTenorS) {
         return recordRefusal(now, 400, "series too close to expiry", { seriesId: series.seriesId, symbol: series.symbol, callerKey });
       }
@@ -1694,6 +1786,9 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         loanAmountCents: loanAmountCents.toString(),
         callerKey,
       };
+      if (isNativeSeries(series) && rawRail !== "btc") {
+        return recordRefusal(now, 400, "usd payout rail disabled on native pilot", openEventMeta);
+      }
       if (rawRail === "usd" && !ctx.usdAssetId) {
         return recordRefusal(now, 400, "usd payout rail not enabled on this desk", openEventMeta);
       }
@@ -1820,7 +1915,6 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       const resolvedPayoutKey = resolveUserPayoutKey(body);
       if (!resolvedPayoutKey.ok) return recordRefusal(now, 400, resolvedPayoutKey.error, { ...pricedMeta, quoteId });
 
-      const boundSeries = bindRegisteredSeries(series, ctx);
       const customPayoutScriptHex = typeof body.payout_pk_script === "string" && body.payout_pk_script.trim()
         ? body.payout_pk_script.trim().toLowerCase()
         : "";
@@ -1869,23 +1963,49 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       }
 
       const deadline = now + quoteTtlS;
-      let boundIntent: ReturnType<typeof bindNclOpenIntent>;
+      let boundIntent: {
+        userPkScript: Uint8Array;
+        payoutPkScript: Uint8Array;
+        intentAddress: string;
+        intentPkScript: Uint8Array;
+      };
       try {
-        boundIntent = bindNclOpenIntent({
-          userPk: hexToBytes(userPk),
-          ...(resolvedPayoutKey.keyHex ? { userPayoutKey: hexToBytes(resolvedPayoutKey.keyHex) } : {}),
-          series: boundSeries,
-          ...(customPayoutScriptHex ? { payoutPkScript: hexToBytes(customPayoutScriptHex) } : {}),
-          collateral: q.btcNotionalSats,
-          ...(q.payoutRail === "btc"
-            ? { payoutAmount: q.payoutAmount }
-            : { payoutAssetId: ctx.usdAssetId!, payoutAssetAmount: q.payoutAmount }),
-          deadline: BigInt(deadline),
-          serverKey: ctx.serverKey,
-          emulatorKey: ctx.emulatorKey,
-          exit: exitDelay,
-          hrp: ctx.hrp,
-        });
+        if (isNativeSeries(series)) {
+          const nativeSeries = bindNativeRegisteredSeries(series, {
+            serverKey: ctx.serverKey,
+            hrp: ctx.hrp,
+            exitDelay,
+          });
+          boundIntent = bindNativeOpenIntentForQuote({
+            userPk: hexToBytes(userPk),
+            ...(resolvedPayoutKey.keyHex ? { userPayoutKey: hexToBytes(resolvedPayoutKey.keyHex) } : {}),
+            series: nativeSeries,
+            ...(customPayoutScriptHex ? { payoutPkScript: hexToBytes(customPayoutScriptHex) } : {}),
+            collateral: q.btcNotionalSats,
+            payoutAmount: q.payoutAmount,
+            deadline: BigInt(deadline),
+            serverKey: ctx.serverKey,
+            exitDelay,
+            hrp: ctx.hrp,
+          });
+        } else {
+          const boundSeries = bindRegisteredSeries(series, ctx);
+          boundIntent = bindNclOpenIntent({
+            userPk: hexToBytes(userPk),
+            ...(resolvedPayoutKey.keyHex ? { userPayoutKey: hexToBytes(resolvedPayoutKey.keyHex) } : {}),
+            series: boundSeries,
+            ...(customPayoutScriptHex ? { payoutPkScript: hexToBytes(customPayoutScriptHex) } : {}),
+            collateral: q.btcNotionalSats,
+            ...(q.payoutRail === "btc"
+              ? { payoutAmount: q.payoutAmount }
+              : { payoutAssetId: ctx.usdAssetId!, payoutAssetAmount: q.payoutAmount }),
+            deadline: BigInt(deadline),
+            serverKey: ctx.serverKey,
+            emulatorKey: ctx.emulatorKey,
+            exit: exitDelay,
+            hrp: ctx.hrp,
+          });
+        }
       } catch (err) {
         return recordRefusal(now, 400, err instanceof Error ? err.message : "intent bind failed", { ...pricedMeta, quoteId });
       }
@@ -2007,6 +2127,9 @@ export function createNclApiHandler(ctx: NclDeskContext) {
         railOrMode: mode as "cashless" | "usd_repay",
         callerKey,
       };
+      if (isNativeSeries(series) && mode !== "cashless") {
+        return recordRefusal(now, 400, "usd_repay disabled on native pilot", exitBaseMeta);
+      }
       if (mode === "usd_repay" && !ctx.usdAssetId) {
         return recordRefusal(now, 400, "usd_repay not enabled on this desk", exitBaseMeta);
       }
@@ -2112,18 +2235,34 @@ export function createNclApiHandler(ctx: NclDeskContext) {
       }
 
       const deadline = now + quoteTtlS;
-      let boundExit: ReturnType<typeof bindNclExitIntent>;
+      let boundExit: {
+        userPkScript: Uint8Array;
+        intentAddress: string;
+        intentPkScript: Uint8Array;
+      };
       try {
-        boundExit = bindNclExitIntent({
-          userPk: hexToBytes(userPk),
-          ...(resolvedPayoutKey.keyHex ? { userPayoutKey: hexToBytes(resolvedPayoutKey.keyHex) } : {}),
-          minBtcOut: btcOutSats,
-          deadline: BigInt(deadline),
-          serverKey: ctx.serverKey,
-          emulatorKey: ctx.emulatorKey,
-          exit: exitDelay,
-          hrp: ctx.hrp,
-        });
+        if (isNativeSeries(series)) {
+          boundExit = bindNativeExitIntentForQuote({
+            userPk: hexToBytes(userPk),
+            ...(resolvedPayoutKey.keyHex ? { userPayoutKey: hexToBytes(resolvedPayoutKey.keyHex) } : {}),
+            minBtcOut: btcOutSats,
+            deadline: BigInt(deadline),
+            serverKey: ctx.serverKey,
+            exitDelay,
+            hrp: ctx.hrp,
+          });
+        } else {
+          boundExit = bindNclExitIntent({
+            userPk: hexToBytes(userPk),
+            ...(resolvedPayoutKey.keyHex ? { userPayoutKey: hexToBytes(resolvedPayoutKey.keyHex) } : {}),
+            minBtcOut: btcOutSats,
+            deadline: BigInt(deadline),
+            serverKey: ctx.serverKey,
+            emulatorKey: ctx.emulatorKey,
+            exit: exitDelay,
+            hrp: ctx.hrp,
+          });
+        }
       } catch (err) {
         return recordRefusal(now, 400, err instanceof Error ? err.message : "exit intent bind failed", { ...pricedExitMeta, quoteId });
       }
