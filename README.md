@@ -1,11 +1,12 @@
 # Lending — Non-Callable Bitcoin-Backed Loans on Arkade
 
-Standalone ArkadeScript + TypeScript backend for non-callable, Bitcoin-backed loans on Arkade.
+Arkade Script + TypeScript lending desk, DIA fixing oracle, market maker console, and renewal keeper for non-callable, Bitcoin-backed loans on Arkade. Built on `@arkade-os/sdk@0.5.22` and the three browser-safe library packages from [`brg444/arkade-derivatives`](https://github.com/brg444/arkade-derivatives) (`@arkade-os/derivatives-contracts`, `@arkade-os/derivatives-pricing`, and `@arkade-os/derivatives-sdk`, pinned at `0.2.0-rc.1`).
 
-The repository runs two lending protocols side by side behind one hardened HTTP proxy:
+The repository supports three contract tracks behind one hardened HTTP proxy:
 
-1. **NCL V1 (active retail protocol):** Standardized, tokenized, fungible non-callable Bitcoin-backed loans (`NclGenesisVaultV1`, `NclMintV1`, `NclVaultV1`, `NclOpenIntentV1`, `NclExitIntentV1`). Borrowers lock Bitcoin into a shared series vault, receive upfront dollars (either native Arkade USD such as `USDT-W` on Rail B, or Bitcoin routed into an atomic Satora USDC VHTLC on Rail A), hold fungible Long tokens with **no liquidations** and **no margin calls**, and can repay early (with dollars or cashlessly in Bitcoin) or collect at maturity via a 2-of-3 DIA oracle quorum.
-2. **Legacy V4 (bilateral maintenance):** Per-position bilateral collateral-funded Bitcoin advance vaults (`OptionIntentV2` + `OptionVaultV4`), kept running untouched so existing V4 positions continue to reboard, close early, and settle cleanly at maturity.
+1. **NCL V1 (`ncl_v1`, active retail protocol):** Standardized, tokenized, fungible non-callable Bitcoin-backed loans (`NclGenesisVaultV1`, `NclMintV1`, `NclVaultV1`, `NclOpenIntentV1`, `NclExitIntentV1`). Borrowers lock Bitcoin into a shared series vault, receive upfront dollars (native Arkade USD such as `USDT-W` on Rail B, or Bitcoin routed into an atomic Satora USDC VHTLC on Rail A), hold fungible Long tokens with **no liquidations** and **no margin calls**, and can repay early (with dollars or cashlessly in Bitcoin) or collect at maturity via a 2-of-3 DIA oracle quorum.
+2. **Native Series (`series_native_v1`, opt-in behind `NCL_ENABLE_NATIVE_SERIES=1`):** Next-generation single-operator-key contracts (`pragma arkade ^0.2.0`, targeting `arkd >= 0.9.27` with zero external emulator sidecar) supplied by `@arkade-os/derivatives-contracts` and `@arkade-os/derivatives-sdk`, paired with authorized 1-of-2 hot keeper renewal (`infra/keeper/`) and shared half-up rounding parity between desk quotes and independent client verification.
+3. **Legacy V4 (bilateral maintenance):** Per-position bilateral collateral-funded Bitcoin advance vaults (`OptionIntentV2` + `OptionVaultV4`), kept running untouched so existing V4 positions continue to reboard, close early, and settle cleanly at maturity.
 
 ---
 
@@ -97,12 +98,15 @@ One Docker image runs in two modes via [scripts/server.mjs](scripts/server.mjs):
 
 | Path | Responsibility |
 |---|---|
-| `contracts/` | NCL V1 ArkadeScript contracts (`ncl_genesis_vault_v1.ark`, `ncl_mint_v1.ark`, `ncl_vault_v1.ark`, `ncl_open_intent_v1.ark`, `ncl_exit_intent_v1.ark`, `ncl_payoffs.ark`), legacy V4 contracts (`option_intent_v2.ark`, `option_vault_v4.ark`, `payoffs_v4.ark`, `dia_csfs.ark`), frozen JSON artifacts, compiler helper (`compile.mjs`), and Go VM parity tests (`contracts/go/`). |
-| `protocol/` | NCL V1 Taproot binding & live genesis audit (`ncl-contracts.ts`), payoff math (`ncl-payoff.ts`), transaction builders (`ncl-tx.ts`), renewal proofs (`ncl-executor.ts`), deterministic series IDs & quote ranking (`ncl-series.ts`), compiled artifact loaders (`ncl-programs.ts`), Black-76 pricing (`pricing.ts`), Deribit live IV surface & forward curve (`deribit.ts`), DIA EIP-712 verification (`dia.ts`, `fixing.ts`), deduplicated operational webhook (`alerts.ts`), mainnet startup guards (`mainnet-guards.ts`), and V4 protocol helpers. |
-| `oracle/` | DIA Lasernet BTC/USD price poller/websocket listener (`feed.ts`), anti-equivocating SQLite WAL store (`store.ts`), and canonical fixing signer with pinned HTTPS peer-quorum convergence and equivocation halting (`service.ts`). |
-| `desk/` | Main supervisor & housekeeping loop (`main.ts`), shared API router & role auth (`api.ts`), NCL V1 SQLite catalog & event log (`ncl-catalog.ts`), NCL public + `/v1/ncl/admin/*` API handler (`ncl-handler.ts`), NCL pricing (`ncl-pricing.ts`), NCL execution/rebalance/redemption/renewal runner (`ncl-runner.ts`), legacy V4 RFQ/fill/close/book modules, spot & basis guards (`spot.ts`, `guards.ts`), rate limiter (`rate-limit.ts`), and wallet maintenance (`maintain.ts`, `finalize.ts`). |
-| `settle/` | Keyless V4 settlement daemon (`main.ts`, `vault.ts`, `positions.ts`, `progress.ts`) plus shared oracle / 2-of-3 NCL quorum fetching (`oracle.ts`). |
-| `scripts/` | All-in-one supervisor & public HTTP proxy (`server.mjs`), origin-pinned console proxy policy (`console-proxy.mjs`), standalone keyless NCL keeper (`ncl-keeper.ts`), Mutinynet & mainnet series grid seeders (`ncl-seed-mutinynet-grid.ts`, `ncl-seed-mainnet-grid.ts`), live 3-oracle Mutinynet E2E (`ncl-lifecycle-mutinynet-e2e.ts`), contract compiler (`compile-contracts.mjs`), offline mainnet keygen (`gen-mainnet-keys.mjs`), and read-only infrastructure preflight (`mainnet-preflight.mjs`). |
+| `contracts/` | Local frozen `ncl_v1` contracts (`ncl_genesis_vault_v1.ark`, `ncl_mint_v1.ark`, `ncl_vault_v1.ark`, `ncl_open_intent_v1.ark`, `ncl_exit_intent_v1.ark`, `ncl_payoffs.ark`), legacy V4 contracts (`option_intent_v2.ark`, `option_vault_v4.ark`, `payoffs_v4.ark`, `dia_csfs.ark`), frozen JSON artifacts, and Go VM parity tests (`contracts/go/`). Native `series_native_v1` contracts come directly from `@arkade-os/derivatives-contracts@0.2.0-rc.1`. |
+| `protocol/` | NCL V1 Taproot binding & live genesis audit (`ncl-contracts.ts`), transaction builders (`ncl-tx.ts`), V1 SDK renewal reconciliation (`ncl-renewal.ts`, `ncl-executor.ts`), native series open-quote verification & borrower approval policy (`ncl-native-verify.ts`, `ncl-native-approval.ts`), shared pricing/payoff wrappers delegating to `@arkade-os/derivatives-pricing` (`ncl-payoff.ts`, `ncl-series.ts`, `pricing.ts`), Deribit live IV surface (`deribit.ts`), DIA EIP-712 verification & log-fallback RPC fetcher delegating crypto to `@arkade-os/derivatives-sdk` (`dia.ts`, `fixing.ts`), SQLite SDK repositories (`sqlite-storage.ts`), deduplicated alert webhook (`alerts.ts`), and mainnet startup guards (`mainnet-guards.ts`). |
+| `infra/` | Authorized native (`series_native_v1`) renewal keeper built on `@arkade-os/sdk`'s `Batch` and `ArkadeContract` (`keeper/renewal.ts`, `keeper/registration.ts`, `keeper/reconciliation.ts`, `alerts.ts`), supporting CEL positive-fee funding and crash-safe SQLite batch registration locks. |
+| `oracle/` | DIA Lasernet BTC/USD price poller/websocket listener (`feed.ts`), anti-equivocating SQLite WAL store with 40-day fixing retention and legacy sample migration (`store.ts`), durable split-view conflict triggers (`conflicts.ts`), and canonical fixing signer with pinned HTTPS peer-quorum convergence and strict low-S verification (`service.ts`). |
+| `desk/` | Main supervisor & housekeeping loop (`main.ts`), shared API router & role auth (`api.ts`), NCL SQLite catalog & event log (`ncl-catalog.ts`), NCL public + `/v1/ncl/admin/*` API handler (`ncl-handler.ts`), shared native servicing & fail-closed keeper wiring (`ncl-native.ts`), NCL pricing (`ncl-pricing.ts`), execution/rebalance/redemption/renewal runner (`ncl-runner.ts`), legacy V4 RFQ/fill/close/book modules, spot & basis guards (`spot.ts`, `guards.ts`), rate limiter (`rate-limit.ts`), and wallet maintenance (`maintain.ts`, `finalize.ts`). |
+| `settle/` | Keyless V4 settlement daemon (`main.ts`, `vault.ts`, `positions.ts`, `progress.ts`) plus shared strict low-S oracle / 2-of-3 quorum fetching (`option-oracle.ts`, `oracle.ts`). |
+| `console/` | Read-only Market Maker Console web application (Quote book, Exposure + stress tabs, Liquidity & upkeep, Maturity) communicating strictly over origin-pinned `GET /api/v1/ncl/admin/*` with a session-only `DESK_ADMIN_READ` token. |
+| `vendor/` | Pinned `@arkade-os/derivatives-{contracts,pricing,sdk}-0.2.0-rc.1.tgz` archives and `.sha256` verification manifests. |
+| `scripts/` | All-in-one supervisor & public HTTP proxy (`server.mjs`), origin-pinned console proxy policy (`console-proxy.mjs`), standalone keyless V1 NCL keeper (`ncl-keeper.ts`), two-process native qualification harness (`native-qualification/`), Mutinynet & mainnet series grid seeders (`ncl-seed-mutinynet-grid.ts`, `ncl-seed-mainnet-grid.ts`), live 3-oracle Mutinynet E2E (`ncl-lifecycle-mutinynet-e2e.ts`), contract compiler (`compile-contracts.mjs`), offline mainnet keygen (`gen-mainnet-keys.mjs`), and read-only infrastructure preflight (`mainnet-preflight.mjs`). |
 
 ---
 
@@ -129,13 +133,13 @@ Run `pnpm check:contracts` to verify all 7 compiled `.artifact.json` files match
 
 ## Pricing & Risk Guards
 
-- **Two-strike OTM IV surface & forward carry (`protocol/pricing.ts`, `protocol/deribit.ts`, `desk/ncl-pricing.ts`):** Interpolates Deribit live OTM put/call total variance (`30s` cache, `5m` stale fallback) and floors carry at `max(DESK_FUNDING_RATE, marketCarryRate)`. Applies `DESK_FINANCING_SPREAD_BPS` annualized on strike and `DESK_EXTRINSIC_SPREAD_BPS` on extrinsic option legs. Guarantees `repayment >= loan` (clamping indicative advance below Strike 1 so retail loans never advertise negative interest).
+- **Shared derivatives pricing & explicit rounding parity (`protocol/pricing.ts`, `protocol/deribit.ts`, `desk/ncl-pricing.ts`):** Delegates Black-76 pricing and series payoff math to `@arkade-os/derivatives-pricing@0.2.0-rc.1`, interpolating Deribit live OTM put/call total variance (`30s` cache, `5m` stale fallback) and flooring carry at `max(DESK_FUNDING_RATE, marketCarryRate)`. Applies `DESK_FINANCING_SPREAD_BPS` annualized on strike and `DESK_EXTRINSIC_SPREAD_BPS` on extrinsic option legs, guaranteeing `repayment >= loan`. Uses `"truncate"` rounding on `ncl_v1` (pinned by `protocol/ncl-compat.test.ts`) and canonical `"half_up"` rounding on `series_native_v1` so desk quotes and `protocol/ncl-native-verify.ts` match to the exact cent and APR.
 - **Spot & basis checks (`desk/guards.ts`, `desk/spot.ts`):** Refuses quotes if DIA spot is older than `90s` or diverges from live exchange spot (`Coinbase`, `Kraken`, `Binance`, `Deribit`) by more than `100` bps (`1.00%`).
 - **Net exposure & float reservation (`desk/ncl-catalog.ts`, `desk/ncl-handler.ts`):**
   - Enforces per-series `DESK_STRIKE_CAP` and book-wide `DESK_TOTAL_CAP` against **live net Short exposure** (`max(0, deskShort - deskLong)` read from batched indexer VTXOs with a 10s cache and SQLite fallback), so early exits and paired burns immediately free capacity.
   - Reserves pure Bitcoin outlay across open Rail A quotes and early exit quotes, plus Rail B USD outlay (`activeOpenUsdOutlayUnits`), and caps `max_loan_cents` on `GET /v1/ncl/series` to the smaller of `DESK_COLLATERAL_MAX_ADVANCE_CENTS` and live free float.
   - Supports `replace_quote_id` so switching repayment modes or refreshing quotes releases the caller's prior reservation atomically.
-- **Oracle peer-quorum hardening (`oracle/service.ts`):** Followers query all pinned HTTPS peers concurrently, require exact pinned pubkeys, stagger adoption/wait timers (`oracle-a` primary -> `oracle-b` -> `oracle-c`), and halt signing with an equivocation alert if two peers present conflicting valid fixings for the same expiry.
+- **Oracle peer-quorum & low-S hardening (`oracle/service.ts`, `oracle/store.ts`, `oracle/conflicts.ts`, `settle/option-oracle.ts`):** Followers query all pinned HTTPS peers (`https://origin#<64-hex-pubkey>`) concurrently, stagger adoption/wait timers (`oracle-a` primary -> `oracle-b` -> `oracle-c`), enforce strict low-S DIA verification via `@arkade-os/derivatives-sdk`, retain signed fixings for 40 days (exceeding the 30-day emergency window), and persist split-view equivocation halts in SQLite (`refuse_conflicting_fixing` trigger) across restarts.
 - **Privacy in quote logs (`desk/ncl-handler.ts`):** Caller keys are pseudonymized with an ephemeral per-process random-salt HMAC (`ck:<16-hex>`) before writing to SQLite (`ncl_quote_events`, `ncl_open_quotes`, `ncl_exit_quotes`), while raw IP keys stay strictly in memory for rate limiting.
 
 ---
@@ -145,7 +149,10 @@ Run `pnpm check:contracts` to verify all 7 compiled `.artifact.json` files match
 1. **Series publish & audit:** Operator runs `scripts/ncl-seed-mutinynet-grid.ts` (or `ncl-seed-mainnet-grid.ts`) to create genesis lanes, burn the placeholder pair, bind lanes to `NclMintV1`, and register each series via loopback `POST /v1/ncl/admin/series` (which requires `verifyNclSeriesLive` to pass against the arkd indexer).
 2. **Loan open:** Wallet fetches `GET /api/v1/ncl/series`, requests a preview then a firm `POST /api/v1/ncl/quote` (auto-selecting Rail B `usd` when the wallet's pinned USD asset matches `usd_asset_id`, or Rail A `btc` + verified Satora VHTLC on mainnet), locally audits the series and verifies the quote, and funds `NclOpenIntentV1`. `NclDeskRunner` leases a free mint lane and executes `buildNclAtomicOpen`.
 3. **Early repayment & rebalance:** Borrower requests `POST /api/v1/ncl/exit/quote` (`usd_repay` or `cashless`) and funds `NclExitIntentV1`. `NclDeskRunner` fills the exit and automatically burns matched Long + Short inventory (`rebalancePairedTokens`) back into pure Bitcoin float.
-4. **Permissionless VTXO renewal.** The desk and standalone keeper submit separate vault and mint batches through SDK 0.5.13. They count a renewal only after matching the original inputs and replacement VTXOs to the same commitment, checking script, value, assets and extended expiry. Nonzero renewal fees stop submission. Use one writer per SQLite store. Preserve the signed proofs under `renewals` or `keeper-renewals` across restarts. Unconfirmed registrations require acknowledged deletion before retry. If a selected round remains unresolved, inspect the original proof and Operator records before taking further action.
+4. **VTXO renewal (`ncl_v1` and `series_native_v1`):**
+   - **`ncl_v1` (permissionless):** The desk and standalone keeper submit separate vault and mint batches through `@arkade-os/sdk@0.5.22`, counting a renewal only after verifying the original inputs and replacement VTXOs against the same commitment (script, value, assets, and extended expiry). Nonzero renewal fees stop V1 submission fail-closed.
+   - **`series_native_v1` (authorized 1-of-2 keeper):** Uses `infra/keeper/` (`SeriesRenewalKeeper`, `createArkadeRenewalSubmitter`, `recoverSeriesRenewal`) backed by `SQLiteBatchRegistrationRepository` and CEL intent-fee funding from the desk's pure-Bitcoin fee wallet. Desk startup refuses to boot (`resolveNativeKeeperAuth`) whenever `NCL_ENABLE_NATIVE_SERIES=1` is enabled or the catalog holds registered native series without a valid `NCL_NATIVE_KEEPER_KEY`.
+   - Use one writer per SQLite store, preserve signed proofs under `renewals/` or `keeper-renewals/` across restarts, and inspect original proofs and Operator records before acting on an unresolved batch round.
 5. **Maturity redemption:** Once `now >= expiry + 60s` and 2 of 3 oracles agree on one canonical DIA fixing:
    - Borrowers redeem their Long tokens from the wallet (`redeemAtMaturity`).
    - `NclDeskRunner.redeemMaturedShorts()` automatically merges fragmented vault VTXOs (`NclVaultV1.merge`, up to 4 merges per tick), redeems the desk's Short tokens into pure Bitcoin float, records every redemption in `ncl_redemptions`, and applies capped retry backoff (`30s..300s`) with operational alerts if quorum fails to form or redemption fails repeatedly.
@@ -191,7 +198,15 @@ All public routes are served by `scripts/server.mjs` with `cache-control: no-sto
 
 ## Market Maker Console & Security Model
 
-- **Zero signing access in the console:** `DESK_KEY` and `ORACLE_KEY` stay strictly inside the desk server container and `/data` volume. No API exposes keys or raw signing.
+### Enforcement is not price truth
+
+| What the contracts enforce | What the desk, oracles, and users still rely on |
+|---|---|
+| Exact Taproot continuation scripts (`OP_TUNNEL`), Bitcoin and asset conservation, 1:1 `Long`/`Short` mint and burn symmetry, dust top-ups, and post-deadline intent refunds (`cancel` / `cancelCltv`). | Offchain DIA Lasernet feed availability, exchange spot/basis honesty, Deribit IV freshness, and independent operation of the three oracle signers. |
+| Valid low-S DIA EIP-712 print inside `[expiry, expiry + 60]` co-signed by 2-of-3 pinned oracle keys (`NclVaultV1` / `SeriesVault`), plus explicit `program_version` separation between `ncl_v1` and `series_native_v1`. | Independent wallet verification of all pinned keys (oracles, guardians, and keepers on native series) and live indexer completeness (`verifyNclSeriesLive` / `verifySeriesLive`) before funding. |
+| Zero-custody keeper renewal (`reboard` preserves exact script, value, and `controlAsset`), plus 30-day 2-of-2 guardian `emergencyExit` / `emergencySweep` on pooled vaults and mint lanes. | Arkade Operator, signer, and indexer availability for offchain fills, renewals, and standalone recovery (see `arkade-derivatives` `docs/recovery.md`), plus the two cold guardians (`backup_pk_a` + `backup_pk_b`) for L1 emergency sweeps. |
+
+- **Zero signing access in the console:** `DESK_KEY`, `ORACLE_KEY`, and `NCL_NATIVE_KEEPER_KEY` stay strictly inside the desk server container and `/data` volume. No API exposes keys or raw signing.
 - **Three distinct bearer tokens (validated with `timingSafeEqual`, minimum 16 chars, pairwise distinct):**
   - `DESK_ADMIN_READ` — Read-only telemetry token for Console V1 (`GET /api/v1/ncl/admin/{status,quotes,exposure,maturity}`).
   - `DESK_ADMIN` — Write/operator token kept strictly server-side/CLI (never put in a browser).
@@ -235,14 +250,17 @@ All public routes are served by `scripts/server.mjs` with `cache-control: no-sto
 | `ORACLE_B_PUBKEY` / `ORACLE_C_PUBKEY` | Yes (auto NUMS off-mainnet) | 64-hex x-only pubkeys of the two independent backup DIA oracles. |
 | `BACKUP_ORACLE_URLS` | Yes | Comma-separated HTTPS origins of `oracle-b` and `oracle-c`. |
 | `BACKUP_EMULATOR_PUBKEY` / `BACKUP_B_PUBKEY` | Yes | Distinct 64-hex x-only cold recovery pubkeys (`backup_pk_a` / `backup_pk_b`). |
-| `PEER_ORACLE_URLS` | Recommended on `oracle-b` / `oracle-c` | Comma-separated `pubkey@https://origin` entries for staggered 3-oracle peer-quorum convergence. |
-| `PEER_ADOPT_DELAY_S` / `PEER_WAIT_S` | `0` / `20` | Staggered peer-adoption delay and local-fallback wait seconds (e.g. `oracle-b`: `0`/`15`, `oracle-c`: `10`/`45`). |
+| `PEER_ORACLE_URLS` | Recommended on `oracle-b` / `oracle-c` | Comma-separated `https://origin#<64-hex-pubkey>` entries for staggered 3-oracle peer-quorum convergence. |
+| `PEER_ADOPT_DELAY_S` / `PEER_WAIT_S` | `0` / `15` | Staggered peer-adoption delay and local-fallback wait seconds (e.g. `oracle-b`: `0`/`15`, `oracle-c`: `10`/`45`). |
 
-### NCL V1, Pricing & Risk Limits
+### NCL V1, Native Series, Pricing & Risk Limits
 
 | Variable | Default | Description |
 |---|---|---|
-| `NCL_ENABLED` | `true` | Enable NCL V1 series catalog, quoting, runner, and admin APIs (`0`/`false` disables). |
+| `NCL_ENABLED` | `true` | Enable NCL series catalog, quoting, runner, and admin APIs (`0`/`false` disables). |
+| `NCL_ENABLE_NATIVE_SERIES` | `false` (`0`) | Opt-in flag enabling registration and quoting of native `series_native_v1` series (requires `NCL_NATIVE_KEEPER_KEY`). Existing registered native series remain serviced even if rolled back to `0`. |
+| `NCL_NATIVE_KEEPER_KEY` | *Unset* | 64-hex hot keeper secret (`keeper_pk_a` or `keeper_pk_b`) for native `series_native_v1` renewals. Required fail-closed whenever `NCL_ENABLE_NATIVE_SERIES=1` or any native series is registered in SQLite. |
+| `NCL_NATIVE_KEEPER_IDX` | `0` | Keeper slot index (`0` or `1`) matching `NCL_NATIVE_KEEPER_KEY`. |
 | `NCL_USD_ASSET_ID` / `NCL_USD_DECIMALS` | *Unset* / `2` | Native Arkade USD asset ID (e.g. Mutinynet `USDT-W`) enabling Rail B opens and `usd_repay` early exits. |
 | `NCL_RENEWAL_WINDOW_S` | `259200` (`3d`) | Window before VTXO expiry to submit permissionless vault & mint-lane `reboard` intents. |
 | `DESK_FUNDING_RATE` | *Required* | Annualized USD funding rate floor in `(0, 1]` (e.g. `0.02` = 2%/yr). |
@@ -264,17 +282,26 @@ All public routes are served by `scripts/server.mjs` with `cache-control: no-sto
 ```bash
 pnpm install
 pnpm typecheck          # TypeScript check (tsc --noEmit)
-pnpm check:contracts    # Verify all 7 compiled .artifact.json files match .ark sources
-pnpm test               # Full Node unit & integration suite
-pnpm test:vm            # Go ark-lib / emulator VM parity tests (NCL V1 + V4)
-pnpm compile:contracts  # Recompile .ark sources to .artifact.json (only when intentionally updating contracts)
+pnpm check:contracts    # Verify all 7 local V1/V4 .artifact.json files match .ark sources
+pnpm test               # Full Node unit & integration suite (130 tests across protocol, oracle, desk, infra)
+pnpm test:vm            # Go ark-lib / emulator VM parity tests (11 tests across NCL V1 + V4)
+pnpm compile:contracts  # Recompile local .ark sources to .artifact.json (only when intentionally updating contracts)
 ```
 
-The desk and wallet pin the same pricing archive from [derivatives commit 685ed00](https://github.com/brg444/arkade-derivatives/commit/685ed00070dcd8054a420e6fc336c5b46f24e4e6). To reproduce it, run `pnpm build` then `pnpm --filter @arkade-os/derivatives-pricing pack` in that checkout. Compare the SHA-256 digest with the file in `vendor/`. The desk keeps its own spreads and truncates repayment and cap amounts to whole cents. [Compatibility tests](protocol/ncl-compat.test.ts) pin the original V1 addresses, authorization digest and quotes.
+### Pinned `@arkade-os/derivatives-*` Archives (`0.2.0-rc.1`)
 
-### Local renewal test
+`vendor/` pins all three browser-safe archives from [`brg444/arkade-derivatives`](https://github.com/brg444/arkade-derivatives) along with `.sha256` digests verified via `cd vendor && shasum -a 256 -c *.sha256`:
 
-To test locally, start an isolated arkd v0.9.27 regtest with the emulator and the Docker container named `arkd`. The test expects the Operator, emulator and Esplora on localhost ports 7070, 7073 and 13901. Run `NCL_LOCAL_REGTEST=1 pnpm test:renewal` with the matching Docker context. The test spends 10,330 regtest sats and checks both V1 replacements, including recovery after losing the finalization reply.
+- `arkade-os-derivatives-contracts-0.2.0-rc.1.tgz` (`c11b4629ae3137fab82aa668fd2134687482f69fdfcb355d7c11d870bd1f157c`)
+- `arkade-os-derivatives-pricing-0.2.0-rc.1.tgz` (`b4cbe0d605a6b18f668363e2c6ca5693b6bd5a33f39890695deb8eef84c5104d`)
+- `arkade-os-derivatives-sdk-0.2.0-rc.1.tgz` (`f0a4294a3c9aebe5820dad8c53f5dd326b859dea28e6be3065fc77d9c9b1e68e`)
+
+The desk preserves its own commercial spreads, truncates `ncl_v1` repayment and cap amounts to whole cents (pinned by [protocol/ncl-compat.test.ts](protocol/ncl-compat.test.ts)), and uses canonical half-up rounding on `series_native_v1` matching [protocol/ncl-native-verify.ts](protocol/ncl-native-verify.ts).
+
+### Local Regtest Suites (`V1` Renewal & Native Two-Process Qualification)
+
+- **V1 renewal (`pnpm test:renewal`):** Start an isolated `arkd v0.9.27` regtest with the emulator on localhost ports `7070`, `7073`, and `13901`, then run `NCL_LOCAL_REGTEST=1 pnpm test:renewal` against the matching Docker context. Spends `10,330` regtest sats and verifies both V1 replacements, including recovery after losing the finalization reply.
+- **Native `series_native_v1` qualification (`pnpm test:native-regtest`):** Runs [scripts/native-qualification/run-qualification.ts](scripts/native-qualification/run-qualification.ts) against a disposable `colima-deriv-ci-*` `arkd v0.9.27` stack, exercising separate desk and borrower wallet processes, 3 local DIA oracles, positive-fee keeper renewals, maturity redemption, and crash recovery.
 
 ### Live Mutinynet Scripts
 
@@ -326,7 +353,7 @@ ORACLE_ONLY=1 \
 NETWORK=bitcoin \
 ORACLE_KEY=<64-hex> \
 ORACLE_ADMIN=<32+ char token> \
-PEER_ORACLE_URLS=<pubA>@https://<primary>,<pubC>@https://<oracle-c> \
+PEER_ORACLE_URLS=https://<primary>#<pubA>,https://<oracle-c>#<pubC> \
 PEER_ADOPT_DELAY_S=0 \
 PEER_WAIT_S=15 \
 pnpm server
