@@ -98,6 +98,15 @@ export type NclLoanTermsSummary = {
   financingCostCents: bigint;
 };
 
+export function nclRepaymentCents(strike1: bigint, btcNotionalSats: bigint): bigint {
+  return (strike1 * btcNotionalSats + SATS_PER_BTC / 2n) / SATS_PER_BTC;
+}
+
+export function nclCapCents(strike2: bigint, btcNotionalSats: bigint): bigint | null {
+  if (strike2 <= 0n) return null;
+  return (strike2 * btcNotionalSats + SATS_PER_BTC / 2n) / SATS_PER_BTC;
+}
+
 /**
  * Compute standardized loan-opening display figures per the NCL specification:
  *   - Opening LTV = Loan Amount / (BTC Notional * Spot)
@@ -127,10 +136,8 @@ export function computeNclLoanTerms(input: {
 
   const collateralUsdCents = (Number(input.btcNotionalSats) / Number(SATS_PER_BTC)) * Number(input.spotCents);
   const openingLtv = Number(input.loanAmountCents) / collateralUsdCents;
-  const repaymentAmountCents = (input.strike1 * input.btcNotionalSats + SATS_PER_BTC / 2n) / SATS_PER_BTC;
-  const capAmountCents = input.strike2 > 0n
-    ? (input.strike2 * input.btcNotionalSats + SATS_PER_BTC / 2n) / SATS_PER_BTC
-    : null;
+  const repaymentAmountCents = nclRepaymentCents(input.strike1, input.btcNotionalSats);
+  const capAmountCents = nclCapCents(input.strike2, input.btcNotionalSats);
   const financingCostCents = repaymentAmountCents - input.loanAmountCents;
   const simpleApr = (Number(financingCostCents) / Number(input.loanAmountCents)) * (SECONDS_PER_YEAR / input.tenorSeconds);
 

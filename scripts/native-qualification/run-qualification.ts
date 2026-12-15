@@ -22,7 +22,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import {
   bindSeries,
   bindSeriesGenesisVault,
-  buildCovenantTx,
+  buildPlainAssetTx,
   buildSeriesGenesisOutputs,
   buildSeriesTokenBurn,
   bytesToHex,
@@ -382,7 +382,7 @@ try {
     totalInputSats: BigInt(pubSeed.value),
   });
   const genesisRes = await submitNativeOffchain(
-    buildCovenantTx(
+    buildPlainAssetTx(
       [{ coin: pubSeed, tapTree: publisherScript.encode(), tapLeafScript: publisherScript.forfeit() }],
       genesisBuild.outputs.slice(0, -1),
       [genesisBuild.packet],
@@ -434,7 +434,8 @@ try {
     mintPkScript: series.mintPkScript,
     mintProgramKey: series.mintProgramKey,
     publisherSigner: hexToBytes(publisherKeyHex),
-    checkpoint,
+    operatorInfo: info,
+    network: networks.regtest,
   });
   const bindRes = await submitNativeOffchain(bindBuilt, ark, publisherIdentity);
   const bindTxid = bindRes.txid;

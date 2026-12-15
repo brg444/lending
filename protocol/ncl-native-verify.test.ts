@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { computeNclLoanTerms, quoteSeriesOpen } from "@arkade-os/derivatives-pricing";
+import { quoteNclOpen } from "../desk/ncl-pricing.ts";
+import { computeNclLoanTerms } from "./ncl-payoff.ts";
 import {
   bindSeries,
   bindSeriesExitIntent,
@@ -496,7 +497,7 @@ test("wallet enforces LTV floor, exit delay, kind 0 eligibility, stale quotes, p
     const t = Number(EXPIRY) - left;
     const dl = t + 120;
     const env = { nowSec: t, spotCents: 5_000_000, vol: 0.55, fundingRate: 0.05 };
-    const priced = quoteSeriesOpen({ series: nclTerms, loanAmountCents: 100_000n, payoutRail: "btc", env });
+    const priced = quoteNclOpen({ series: nclTerms, loanAmountCents: 100_000n, payoutRail: "btc", rounding: "half_up", env });
     assert.equal(priced.ok, true);
     if (!priced.ok) continue;
     const intent = bindSeriesOpenIntent({

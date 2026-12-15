@@ -1,12 +1,11 @@
 import {
   DUST_SATS,
   MIN_MINT_SATS,
-  nclCapCents,
-  nclRepaymentCents,
   Q_MAX,
   SATS_PER_BTC,
   SECONDS_PER_YEAR,
 } from "@arkade-os/derivatives-pricing";
+import { nclCapCents, nclRepaymentCents } from "./ncl-payoff.ts";
 import {
   bindSeriesExitIntent,
   bindSeriesOpenIntent,

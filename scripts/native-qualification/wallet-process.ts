@@ -12,14 +12,15 @@ import { setTimeout as wait } from "node:timers/promises";
 
 import {
   bindSeriesOpenIntent,
-  buildCovenantTx,
-  buildSeriesOpenCancel,
-  buildSeriesVaultRedeem,
+  buildPlainAssetTx,
+  buildPlannedCovenantTx,
   bytesToHex,
   CARRIER_SATS,
   hexToBytes,
   NATIVE_SERIES_PROGRAM_VERSION,
   payoutVtxo,
+  planSeriesOpenCancel,
+  planSeriesVaultRedeem,
   submitNativeOffchain,
   verifySeriesDescriptor,
   verifySeriesLive,
@@ -178,7 +179,7 @@ function buildUnsignedFunding(
   if (selected.change > 0n) {
     outputs.push({ script: walletScript.pkScript, amount: selected.change });
   }
-  return buildCovenantTx(selected.coins.map(spendCoin), outputs, [], checkpoint);
+  return buildPlainAssetTx(selected.coins.map(spendCoin), outputs, [], checkpoint);
 }
 
 function out(obj: unknown) {
@@ -548,12 +549,14 @@ if (cmd === "open-and-cancel") {
     exitDelay,
     hrp,
   });
-  const cancelBuilt = buildSeriesOpenCancel({
-    openIntent: boundIntent,
-    intentCoin,
-    auto: false,
-    checkpoint,
-  });
+  const cancelBuilt = await buildPlannedCovenantTx(
+    planSeriesOpenCancel({
+      openIntent: boundIntent,
+      intentCoin,
+      auto: false,
+    }),
+    { operatorInfo: info, network: networks.regtest },
+  );
   const cancelRes = await submitNativeOffchain(cancelBuilt, ark, identity);
   const refunded = await waitForIndexedCoin(
     indexer,
@@ -599,6 +602,7 @@ if (cmd === "redeem-long") {
     operator: { operatorKey, hrp },
     expectedGenesisTxid: op.genesisTxid,
     requireExplicitProgramVersion: true,
+    expectedSymbolPrefix: "NCL",
   });
 
   const expectedOracles: [string, string, string] = [
@@ -633,28 +637,30 @@ if (cmd === "redeem-long") {
     strike2: series.strike2,
     qty: longQty,
   });
-  const redeemBuilt = buildSeriesVaultRedeem({
-    series,
-    side: "long",
-    vaultCoin,
-    tokenSpends: [spendCoin(longCoin)],
-    tokenInputs: [{ tokenSpendIndex: 0, amount: longQty }],
-    burnQty: longQty,
-    fixing: {
-      price: q.fixing.price,
-      time: BigInt(q.fixing.time),
-      nonce: q.fixing.nonce,
-      intentExpiry: BigInt(q.fixing.intentExpiry),
-      sig: q.fixing.sig,
-    },
-    quorum: [
-      { idx: q.oracleIdx1, sig: q.oracleSig1 },
-      { idx: q.oracleIdx2, sig: q.oracleSig2 },
-    ],
-    recipientPkScript: walletScript.pkScript,
-    tokenChangePkScript: walletScript.pkScript,
-    checkpoint,
-  });
+  const redeemBuilt = await buildPlannedCovenantTx(
+    planSeriesVaultRedeem({
+      series,
+      side: "long",
+      vaultCoin,
+      tokenSpends: [spendCoin(longCoin)],
+      tokenInputs: [{ tokenSpendIndex: 0, amount: longQty }],
+      burnQty: longQty,
+      fixing: {
+        price: q.fixing.price,
+        time: BigInt(q.fixing.time),
+        nonce: q.fixing.nonce,
+        intentExpiry: BigInt(q.fixing.intentExpiry),
+        sig: q.fixing.sig,
+      },
+      quorum: [
+        { idx: q.oracleIdx1, sig: q.oracleSig1 },
+        { idx: q.oracleIdx2, sig: q.oracleSig2 },
+      ],
+      recipientPkScript: walletScript.pkScript,
+      tokenChangePkScript: walletScript.pkScript,
+    }),
+    { operatorInfo: info, network: networks.regtest },
+  );
 
   const redeemRes = await submitNativeOffchain(redeemBuilt, ark, identity);
   const payoutCoin = await waitForIndexedCoin(

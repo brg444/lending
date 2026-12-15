@@ -12,7 +12,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import {
   bindSeries,
   bindSeriesOpenIntent,
-  buildCovenantTx,
+  buildPlainAssetTx,
   bytesToHex,
   CARRIER_SATS,
   formatSeriesSymbol,
@@ -102,7 +102,7 @@ function makeApprovalFixture(network: "regtest" | "bitcoin" = "regtest") {
   const wireSeries: WireSeriesDescriptor = {
     program_version: NATIVE_SERIES_PROGRAM_VERSION,
     series_id: seriesId({ network, kind: 0, strike1, strike2, expiry }),
-    symbol: formatSeriesSymbol({ kind: 0, strike1, strike2, expiry }),
+    symbol: formatSeriesSymbol({ kind: 0, strike1, strike2, expiry }, "NCL"),
     network,
     kind: 0,
     strike1: strike1.toString(),
@@ -172,7 +172,7 @@ function makeApprovalFixture(network: "regtest" | "bitcoin" = "regtest") {
   };
 
   const buildPayload = (outputs?: { script: Uint8Array; amount: bigint }[], packets: asset.Packet[] = []) => {
-    const built = buildCovenantTx(
+    const built = buildPlainAssetTx(
       [{ coin: fundingCoin, tapTree: userVtxo.encode(), tapLeafScript: userVtxo.forfeit() }],
       outputs ?? [
         { script: open.intentPkScript, amount: collateral + CARRIER_SATS },

@@ -130,6 +130,8 @@ const runner = new NclDeskRunner({
   exitDelayS: exitDelay,
   deskPkScript: deskScript.pkScript,
   checkpoint,
+  operatorInfo: info,
+  network: networks.regtest,
   renewalWindowS,
   skipRunwayCheck: true,
   onOperationalAlert: (alert) => {

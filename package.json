@@ -18,7 +18,7 @@
     "mainnet:keygen": "node scripts/gen-mainnet-keys.mjs",
     "test:renewal": "node --experimental-strip-types --experimental-eventsource scripts/ncl-renew-regtest.ts",
     "test:native-regtest": "node --experimental-strip-types --experimental-eventsource scripts/native-qualification/run-qualification.ts",
-    "test": "node --experimental-strip-types --test infra/renewal-keeper.test.ts infra/renewal-receipts.test.ts protocol/ncl-compat.test.ts protocol/ncl-native-verify.test.ts protocol/ncl-native-approval.test.ts protocol/ncl-renewal.test.ts protocol/kinds.test.ts protocol/payoff.test.ts protocol/ncl.test.ts protocol/pricing.test.ts protocol/arkade-sighash.test.ts protocol/fixing.test.ts protocol/intent-state.test.ts protocol/deribit.test.ts protocol/dia.test.ts protocol/dia-rpc.test.ts protocol/mainnet-guards.test.ts protocol/sqlite-storage.test.ts oracle/service.test.ts desk/book.test.ts desk/close.test.ts desk/collateral-v4.test.ts desk/digest.test.ts desk/finalize.test.ts desk/guards.test.ts desk/maintain.test.ts desk/ncl.test.ts desk/ncl-native.test.ts desk/rate-limit.test.ts",
+    "test": "node --experimental-strip-types --test infra/renewal-keeper.test.ts infra/renewal-receipts.test.ts protocol/ncl-compat.test.ts protocol/ncl-native-verify.test.ts protocol/ncl-native-approval.test.ts protocol/ncl-renewal.test.ts protocol/kinds.test.ts protocol/payoff.test.ts protocol/ncl.test.ts protocol/pricing.test.ts protocol/arkade-sighash.test.ts protocol/fixing.test.ts protocol/intent-state.test.ts protocol/deribit.test.ts protocol/dia.test.ts protocol/dia-rpc.test.ts protocol/mainnet-guards.test.ts protocol/sqlite-storage.test.ts oracle/service.test.ts desk/book.test.ts desk/close.test.ts desk/collateral-v4.test.ts desk/digest.test.ts desk/finalize.test.ts desk/guards.test.ts desk/maintain.test.ts desk/ncl.test.ts desk/ncl-native.test.ts desk/rate-limit.test.ts scripts/recovery/recover.test.mjs",
     "test:vm": "cd contracts/go && go test -v ./...",
     "oracle": "node --experimental-strip-types oracle/main.ts",
     "desk": "node --experimental-strip-types --experimental-eventsource desk/main.ts",
@@ -26,13 +26,13 @@
     "ncl:keeper": "node --experimental-strip-types --experimental-eventsource scripts/ncl-keeper.ts"
   },
   "dependencies": {
-    "@arkade-os/derivatives-pricing": "file:./vendor/arkade-os-derivatives-pricing-0.2.0-rc.1.tgz",
+    "@arkade-os/derivatives-pricing": "file:./vendor/arkade-os-derivatives-pricing-0.2.0-rc.2.tgz",
     "@arkade-os/sdk": "0.5.22",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.0.1",
     "@scure/base": "2.4.0",
-    "@arkade-os/derivatives-contracts": "file:./vendor/arkade-os-derivatives-contracts-0.2.0-rc.1.tgz",
-    "@arkade-os/derivatives-sdk": "file:./vendor/arkade-os-derivatives-sdk-0.2.0-rc.1.tgz"
+    "@arkade-os/derivatives-contracts": "file:./vendor/arkade-os-derivatives-contracts-0.2.0-rc.2.tgz",
+    "@arkade-os/derivatives-sdk": "file:./vendor/arkade-os-derivatives-sdk-0.2.0-rc.2.tgz"
   },
   "devDependencies": {
     "@arkade-os/compiler": "0.1.0",
@@ -43,9 +43,9 @@
   "pnpm": {
     "overrides": {
       "@arkade-os/sdk": "0.5.22",
-      "@arkade-os/derivatives-contracts": "file:./vendor/arkade-os-derivatives-contracts-0.2.0-rc.1.tgz",
-      "@arkade-os/derivatives-pricing": "file:./vendor/arkade-os-derivatives-pricing-0.2.0-rc.1.tgz",
-      "@arkade-os/derivatives-sdk": "file:./vendor/arkade-os-derivatives-sdk-0.2.0-rc.1.tgz"
+      "@arkade-os/derivatives-contracts": "file:./vendor/arkade-os-derivatives-contracts-0.2.0-rc.2.tgz",
+      "@arkade-os/derivatives-pricing": "file:./vendor/arkade-os-derivatives-pricing-0.2.0-rc.2.tgz",
+      "@arkade-os/derivatives-sdk": "file:./vendor/arkade-os-derivatives-sdk-0.2.0-rc.2.tgz"
     }
   }
 }

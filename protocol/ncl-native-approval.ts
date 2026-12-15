@@ -130,6 +130,7 @@ export function verifyNativeLoanFundingApproval(
     pins: input.pins,
     expectedGenesisTxid: input.expectedGenesisTxid,
     requireExplicitProgramVersion: true,
+    expectedSymbolPrefix: "NCL",
   });
 
   // Require live indexer genesis & control-holder evidence; structural checks alone never authorize spending.

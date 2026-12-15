@@ -37,11 +37,19 @@ function p2trHex(seed: number): string {
   return `5120${pubHex(seed)}`;
 }
 
-function dummyPrevTx(pkScriptHex: string, value: bigint): Uint8Array {
+function dummyCoin(tag: number, pkScriptHex: string, value: bigint, expiresAt: number, assets?: { assetId: string; amount: bigint }[]) {
   const tx = new Transaction({ version: 3 });
-  tx.addInput({ txid: new Uint8Array(32).fill(9), index: 0 });
+  tx.addInput({ txid: new Uint8Array(32).fill(tag), index: 0 });
   tx.addOutput({ script: hexToBytes(pkScriptHex), amount: value });
-  return tx.unsignedTx;
+  return {
+    txid: tx.id,
+    vout: 0,
+    value,
+    outpointKey: `${tx.id}:0`,
+    expiresAt,
+    ...(assets ? { assets } : {}),
+    prevTx: tx.unsignedTx,
+  };
 }
 
 function apiReq(
@@ -241,6 +249,7 @@ test("native series_native_v1 desk registration, direct-BTC quoting, pause-opens
       operator: { operatorKey: serverKey, hrp: networks.regtest.hrp },
       expectedGenesisTxid: genesisTxid,
       requireExplicitProgramVersion: true,
+      expectedSymbolPrefix: "NCL",
     });
     const wireQuote: WireSeriesOpenQuote = {
       program_version: quoteBody.program_version,
@@ -375,46 +384,17 @@ test("native series_native_v1 desk registration, direct-BTC quoting, pause-opens
       skipRunwayCheck: true,
       listScriptCoins: async (pkScript) => {
         if (pkScript === quoteBody.intent_pk_script) {
-          return [{
-            txid: "55".repeat(32),
-            vout: 0,
-            value: collateral + CARRIER_SATS,
-            outpointKey: `${"55".repeat(32)}:0`,
-            expiresAt: now + 86_400,
-            prevTx: dummyPrevTx(pkScript, collateral + CARRIER_SATS),
-          }];
+          return [dummyCoin(5, pkScript, collateral + CARRIER_SATS, now + 86_400)];
         }
         if (pkScript === seriesBody.pk_scripts.mint) {
-          return [{
-            txid: "66".repeat(32),
-            vout: 0,
-            value: CARRIER_SATS,
-            outpointKey: `${"66".repeat(32)}:0`,
-            expiresAt: now + 3_600,
-            assets: [{ assetId: seriesBody.assets.control, amount: 1n }],
-            prevTx: dummyPrevTx(pkScript, CARRIER_SATS),
-          }];
+          return [dummyCoin(6, pkScript, CARRIER_SATS, now + 3_600, [{ assetId: seriesBody.assets.control, amount: 1n }])];
         }
         if (pkScript === seriesBody.pk_scripts.vault) {
-          return [{
-            txid: "77".repeat(32),
-            vout: 0,
-            value: collateral,
-            outpointKey: `${"77".repeat(32)}:0`,
-            expiresAt: now + 3_600,
-            prevTx: dummyPrevTx(pkScript, collateral),
-          }];
+          return [dummyCoin(7, pkScript, collateral, now + 3_600)];
         }
         return [];
       },
-      listDeskCoins: async () => [{
-        txid: "88".repeat(32),
-        vout: 0,
-        value: payout + CARRIER_SATS + 10_000n,
-        outpointKey: `${"88".repeat(32)}:0`,
-        expiresAt: now + 86_400,
-        prevTx: dummyPrevTx(deskScriptHex, payout + CARRIER_SATS + 10_000n),
-      }],
+      listDeskCoins: async () => [dummyCoin(8, deskScriptHex, payout + CARRIER_SATS + 10_000n, now + 86_400)],
       toDeskSignedSpend: (coin) => ({
         coin,
         tapTree: deskScript.encode(),

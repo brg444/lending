@@ -1,6 +1,6 @@
 # Lending — Non-Callable Bitcoin-Backed Loans on Arkade
 
-Arkade Script + TypeScript lending desk, DIA fixing oracle, market maker console, and renewal keeper for non-callable, Bitcoin-backed loans on Arkade. Built on `@arkade-os/sdk@0.5.22` and the three browser-safe library packages from [`brg444/arkade-derivatives`](https://github.com/brg444/arkade-derivatives) (`@arkade-os/derivatives-contracts`, `@arkade-os/derivatives-pricing`, and `@arkade-os/derivatives-sdk`, pinned at `0.2.0-rc.1`).
+Arkade Script + TypeScript lending desk, DIA fixing oracle, market maker console, and renewal keeper for non-callable, Bitcoin-backed loans on Arkade. Built on `@arkade-os/sdk@0.5.22` and the three browser-safe library packages from [`brg444/arkade-derivatives`](https://github.com/brg444/arkade-derivatives) (`@arkade-os/derivatives-contracts`, `@arkade-os/derivatives-pricing`, and `@arkade-os/derivatives-sdk`, pinned at `0.2.0-rc.2`).
 
 The repository supports three contract tracks behind one hardened HTTP proxy:
 
@@ -98,15 +98,15 @@ One Docker image runs in two modes via [scripts/server.mjs](scripts/server.mjs):
 
 | Path | Responsibility |
 |---|---|
-| `contracts/` | Local frozen `ncl_v1` contracts (`ncl_genesis_vault_v1.ark`, `ncl_mint_v1.ark`, `ncl_vault_v1.ark`, `ncl_open_intent_v1.ark`, `ncl_exit_intent_v1.ark`, `ncl_payoffs.ark`), legacy V4 contracts (`option_intent_v2.ark`, `option_vault_v4.ark`, `payoffs_v4.ark`, `dia_csfs.ark`), frozen JSON artifacts, and Go VM parity tests (`contracts/go/`). Native `series_native_v1` contracts come directly from `@arkade-os/derivatives-contracts@0.2.0-rc.1`. |
+| `contracts/` | Local frozen `ncl_v1` contracts (`ncl_genesis_vault_v1.ark`, `ncl_mint_v1.ark`, `ncl_vault_v1.ark`, `ncl_open_intent_v1.ark`, `ncl_exit_intent_v1.ark`, `ncl_payoffs.ark`), legacy V4 contracts (`option_intent_v2.ark`, `option_vault_v4.ark`, `payoffs_v4.ark`, `dia_csfs.ark`), frozen JSON artifacts, and Go VM parity tests (`contracts/go/`). Native `series_native_v1` contracts come directly from `@arkade-os/derivatives-contracts@0.2.0-rc.2`. |
 | `protocol/` | NCL V1 Taproot binding & live genesis audit (`ncl-contracts.ts`), transaction builders (`ncl-tx.ts`), V1 SDK renewal reconciliation (`ncl-renewal.ts`, `ncl-executor.ts`), native series open-quote verification & borrower approval policy (`ncl-native-verify.ts`, `ncl-native-approval.ts`), shared pricing/payoff wrappers delegating to `@arkade-os/derivatives-pricing` (`ncl-payoff.ts`, `ncl-series.ts`, `pricing.ts`), Deribit live IV surface (`deribit.ts`), DIA EIP-712 verification & log-fallback RPC fetcher delegating crypto to `@arkade-os/derivatives-sdk` (`dia.ts`, `fixing.ts`), SQLite SDK repositories (`sqlite-storage.ts`), deduplicated alert webhook (`alerts.ts`), and mainnet startup guards (`mainnet-guards.ts`). |
 | `infra/` | Authorized native (`series_native_v1`) renewal keeper built on `@arkade-os/sdk`'s `Batch` and `ArkadeContract` (`keeper/renewal.ts`, `keeper/registration.ts`, `keeper/reconciliation.ts`, `alerts.ts`), supporting CEL positive-fee funding and crash-safe SQLite batch registration locks. |
 | `oracle/` | DIA Lasernet BTC/USD price poller/websocket listener (`feed.ts`), anti-equivocating SQLite WAL store with 40-day fixing retention and legacy sample migration (`store.ts`), durable split-view conflict triggers (`conflicts.ts`), and canonical fixing signer with pinned HTTPS peer-quorum convergence and strict low-S verification (`service.ts`). |
 | `desk/` | Main supervisor & housekeeping loop (`main.ts`), shared API router & role auth (`api.ts`), NCL SQLite catalog & event log (`ncl-catalog.ts`), NCL public + `/v1/ncl/admin/*` API handler (`ncl-handler.ts`), shared native servicing & fail-closed keeper wiring (`ncl-native.ts`), NCL pricing (`ncl-pricing.ts`), execution/rebalance/redemption/renewal runner (`ncl-runner.ts`), legacy V4 RFQ/fill/close/book modules, spot & basis guards (`spot.ts`, `guards.ts`), rate limiter (`rate-limit.ts`), and wallet maintenance (`maintain.ts`, `finalize.ts`). |
 | `settle/` | Keyless V4 settlement daemon (`main.ts`, `vault.ts`, `positions.ts`, `progress.ts`) plus shared strict low-S oracle / 2-of-3 quorum fetching (`option-oracle.ts`, `oracle.ts`). |
 | `console/` | Read-only Market Maker Console web application (Quote book, Exposure + stress tabs, Liquidity & upkeep, Maturity) communicating strictly over origin-pinned `GET /api/v1/ncl/admin/*` with a session-only `DESK_ADMIN_READ` token. |
-| `vendor/` | Pinned `@arkade-os/derivatives-{contracts,pricing,sdk}-0.2.0-rc.1.tgz` archives and `.sha256` verification manifests. |
-| `scripts/` | All-in-one supervisor & public HTTP proxy (`server.mjs`), origin-pinned console proxy policy (`console-proxy.mjs`), standalone keyless V1 NCL keeper (`ncl-keeper.ts`), two-process native qualification harness (`native-qualification/`), Mutinynet & mainnet series grid seeders (`ncl-seed-mutinynet-grid.ts`, `ncl-seed-mainnet-grid.ts`), live 3-oracle Mutinynet E2E (`ncl-lifecycle-mutinynet-e2e.ts`), contract compiler (`compile-contracts.mjs`), offline mainnet keygen (`gen-mainnet-keys.mjs`), and read-only infrastructure preflight (`mainnet-preflight.mjs`). |
+| `vendor/` | Pinned `@arkade-os/derivatives-{contracts,pricing,sdk}-0.2.0-rc.2.tgz` archives and `.sha256` verification manifests. |
+| `scripts/` | All-in-one supervisor & public HTTP proxy (`server.mjs`), origin-pinned console proxy policy (`console-proxy.mjs`), standalone keyless V1 NCL keeper (`ncl-keeper.ts`), standalone borrower/operator recovery CLI (`recovery/recover.mjs`), two-process native qualification harness (`native-qualification/`), Mutinynet & mainnet series grid seeders (`ncl-seed-mutinynet-grid.ts`, `ncl-seed-mainnet-grid.ts`), live 3-oracle Mutinynet E2E (`ncl-lifecycle-mutinynet-e2e.ts`), contract compiler (`compile-contracts.mjs`), offline mainnet keygen (`gen-mainnet-keys.mjs`), and read-only infrastructure preflight (`mainnet-preflight.mjs`). |
 
 ---
 
@@ -133,7 +133,8 @@ Run `pnpm check:contracts` to verify all 7 compiled `.artifact.json` files match
 
 ## Pricing & Risk Guards
 
-- **Shared derivatives pricing & explicit rounding parity (`protocol/pricing.ts`, `protocol/deribit.ts`, `desk/ncl-pricing.ts`):** Delegates Black-76 pricing and series payoff math to `@arkade-os/derivatives-pricing@0.2.0-rc.1`, interpolating Deribit live OTM put/call total variance (`30s` cache, `5m` stale fallback) and flooring carry at `max(DESK_FUNDING_RATE, marketCarryRate)`. Applies `DESK_FINANCING_SPREAD_BPS` annualized on strike and `DESK_EXTRINSIC_SPREAD_BPS` on extrinsic option legs, guaranteeing `repayment >= loan`. Uses `"truncate"` rounding on `ncl_v1` (pinned by `protocol/ncl-compat.test.ts`) and canonical `"half_up"` rounding on `series_native_v1` so desk quotes and `protocol/ncl-native-verify.ts` match to the exact cent and APR.
+- **Standalone borrower/operator recovery (`scripts/recovery/recover.mjs`, `docs/recovery.md`):** Relocated from `arkade-derivatives` so borrowers and desks can inspect and execute permissionless intent cancels, matched-pair burns, and 2-of-3 quorum maturity redemptions directly from public JSON receipts (dry-run by default with `--execute` opt-in).
+- **Shared derivatives pricing & explicit rounding parity (`protocol/pricing.ts`, `protocol/deribit.ts`, `desk/ncl-pricing.ts`):** Delegates Black-76 pricing and series payoff math to `@arkade-os/derivatives-pricing@0.2.0-rc.2`, interpolating Deribit live OTM put/call total variance (`30s` cache, `5m` stale fallback) and flooring carry at `max(DESK_FUNDING_RATE, marketCarryRate)`. Applies `DESK_FINANCING_SPREAD_BPS` annualized on strike and `DESK_EXTRINSIC_SPREAD_BPS` on extrinsic option legs, guaranteeing `repayment >= loan`. Uses `"truncate"` rounding on `ncl_v1` (pinned by `protocol/ncl-compat.test.ts`) and canonical `"half_up"` rounding on `series_native_v1` so desk quotes and `protocol/ncl-native-verify.ts` match to the exact cent and APR.
 - **Spot & basis checks (`desk/guards.ts`, `desk/spot.ts`):** Refuses quotes if DIA spot is older than `90s` or diverges from live exchange spot (`Coinbase`, `Kraken`, `Binance`, `Deribit`) by more than `100` bps (`1.00%`).
 - **Net exposure & float reservation (`desk/ncl-catalog.ts`, `desk/ncl-handler.ts`):**
   - Enforces per-series `DESK_STRIKE_CAP` and book-wide `DESK_TOTAL_CAP` against **live net Short exposure** (`max(0, deskShort - deskLong)` read from batched indexer VTXOs with a 10s cache and SQLite fallback), so early exits and paired burns immediately free capacity.
@@ -283,18 +284,18 @@ All public routes are served by `scripts/server.mjs` with `cache-control: no-sto
 pnpm install
 pnpm typecheck          # TypeScript check (tsc --noEmit)
 pnpm check:contracts    # Verify all 7 local V1/V4 .artifact.json files match .ark sources
-pnpm test               # Full Node unit & integration suite (130 tests across protocol, oracle, desk, infra)
+pnpm test               # Full Node unit & integration suite (133 tests across protocol, oracle, desk, infra, scripts/recovery)
 pnpm test:vm            # Go ark-lib / emulator VM parity tests (11 tests across NCL V1 + V4)
 pnpm compile:contracts  # Recompile local .ark sources to .artifact.json (only when intentionally updating contracts)
 ```
 
-### Pinned `@arkade-os/derivatives-*` Archives (`0.2.0-rc.1`)
+### Pinned `@arkade-os/derivatives-*` Archives (`0.2.0-rc.2`)
 
 `vendor/` pins all three browser-safe archives from [`brg444/arkade-derivatives`](https://github.com/brg444/arkade-derivatives) along with `.sha256` digests verified via `cd vendor && shasum -a 256 -c *.sha256`:
 
-- `arkade-os-derivatives-contracts-0.2.0-rc.1.tgz` (`c11b4629ae3137fab82aa668fd2134687482f69fdfcb355d7c11d870bd1f157c`)
-- `arkade-os-derivatives-pricing-0.2.0-rc.1.tgz` (`b4cbe0d605a6b18f668363e2c6ca5693b6bd5a33f39890695deb8eef84c5104d`)
-- `arkade-os-derivatives-sdk-0.2.0-rc.1.tgz` (`f0a4294a3c9aebe5820dad8c53f5dd326b859dea28e6be3065fc77d9c9b1e68e`)
+- `arkade-os-derivatives-contracts-0.2.0-rc.2.tgz` (`8c7c3a3f2592d12ed7606cf36b7dfcf36288398766cf405ec2f05e01ff80a42a`)
+- `arkade-os-derivatives-pricing-0.2.0-rc.2.tgz` (`614547faf5f22a282ec291ca395a234adb98f964c123ae959b6be8514a79c89d`)
+- `arkade-os-derivatives-sdk-0.2.0-rc.2.tgz` (`0ee28dd6352d3791f48c41c3a90cb24a535a31748a971e1a77d893a63811f6a3`)
 
 The desk preserves its own commercial spreads, truncates `ncl_v1` repayment and cap amounts to whole cents (pinned by [protocol/ncl-compat.test.ts](protocol/ncl-compat.test.ts)), and uses canonical half-up rounding on `series_native_v1` matching [protocol/ncl-native-verify.ts](protocol/ncl-native-verify.ts).
 

@@ -1380,6 +1380,8 @@ const nclRunner = nclCatalog
       exitDelayS: netProfile.exit,
       deskPkScript: deskScript.pkScript,
       checkpoint: client.checkpoint,
+      operatorInfo: arkInfo,
+      network,
       renewalWindowS: nclRenewalWindowS,
       onUrgentExpiryAlert: (alert) => {
         void alertWebhook.send({
