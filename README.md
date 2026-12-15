@@ -198,13 +198,13 @@ All public routes are served by `scripts/server.mjs` with `cache-control: no-sto
 
 ## Market Maker Console & Security Model
 
-### Enforcement is not price truth
+### Contract guarantees vs. operational assumptions
 
-| What the contracts enforce | What the desk, oracles, and users still rely on |
+| Enforced by Arkade Script | Relies on desk, oracle, or Operator operation |
 |---|---|
-| Exact Taproot continuation scripts (`OP_TUNNEL`), Bitcoin and asset conservation, 1:1 `Long`/`Short` mint and burn symmetry, dust top-ups, and post-deadline intent refunds (`cancel` / `cancelCltv`). | Offchain DIA Lasernet feed availability, exchange spot/basis honesty, Deribit IV freshness, and independent operation of the three oracle signers. |
-| Valid low-S DIA EIP-712 print inside `[expiry, expiry + 60]` co-signed by 2-of-3 pinned oracle keys (`NclVaultV1` / `SeriesVault`), plus explicit `program_version` separation between `ncl_v1` and `series_native_v1`. | Independent wallet verification of all pinned keys (oracles, guardians, and keepers on native series) and live indexer completeness (`verifyNclSeriesLive` / `verifySeriesLive`) before funding. |
-| Zero-custody keeper renewal (`reboard` preserves exact script, value, and `controlAsset`), plus 30-day 2-of-2 guardian `emergencyExit` / `emergencySweep` on pooled vaults and mint lanes. | Arkade Operator, signer, and indexer availability for offchain fills, renewals, and standalone recovery (see `arkade-derivatives` `docs/recovery.md`), plus the two cold guardians (`backup_pk_a` + `backup_pk_b`) for L1 emergency sweeps. |
+| Exact Taproot continuation scripts (`OP_TUNNEL`), Bitcoin and asset conservation, 1:1 `Long`/`Short` mint and burn symmetry, dust remainders, and permissionless post-deadline intent refunds (`cancel` / `cancelCltv`). | DIA Lasernet uptime, accurate exchange spot and Deribit IV feeds, and independent operation of the three oracle signers. |
+| Valid low-S DIA EIP-712 print inside `[expiry, expiry + 60]` co-signed by 2-of-3 pinned oracle keys (`NclVaultV1` / `SeriesVault`), plus explicit `program_version` separation between `ncl_v1` and `series_native_v1`. | Independent wallet verification of all pinned keys (oracles, guardians, and native keepers) and live indexer completeness (`verifyNclSeriesLive` / `verifySeriesLive`) before funding. |
+| Zero-custody renewal (`reboard` preserves script, value, and `controlAsset`), plus 30-day 2-of-2 guardian `emergencyExit` / `emergencySweep` on pooled vaults and mint lanes. | Arkade Operator, signer, and indexer availability for offchain fills, renewals, and standalone recovery, plus the two cold guardians (`backup_pk_a` + `backup_pk_b`) for L1 emergency sweeps. |
 
 - **Zero signing access in the console:** `DESK_KEY`, `ORACLE_KEY`, and `NCL_NATIVE_KEEPER_KEY` stay strictly inside the desk server container and `/data` volume. No API exposes keys or raw signing.
 - **Three distinct bearer tokens (validated with `timingSafeEqual`, minimum 16 chars, pairwise distinct):**
