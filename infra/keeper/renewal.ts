@@ -1,11 +1,11 @@
 import {
-  assetIdArg,
   bytesToHex,
   signReboardProof,
   type ReboardAuthSpec,
   type ReboardFeeFunding,
   type ReboardLeg,
 } from "@arkade-os/derivatives-sdk";
+import { assetIdArg } from "@arkade-os/derivatives-sdk/hex";
 import {
   arkade,
   ArkAddress,

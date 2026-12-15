@@ -289,13 +289,13 @@ pnpm test:vm            # Go ark-lib / emulator VM parity tests (11 tests across
 pnpm compile:contracts  # Recompile local .ark sources to .artifact.json (only when intentionally updating contracts)
 ```
 
-### Pinned `@arkade-os/derivatives-*` Archives (`0.2.0-rc.2`)
+### Pinned `@arkade-os/derivatives-*` Archives (`0.2.0-rc.3`)
 
 `vendor/` pins all three browser-safe archives from [`brg444/arkade-derivatives`](https://github.com/brg444/arkade-derivatives) along with `.sha256` digests verified via `cd vendor && shasum -a 256 -c *.sha256`:
 
-- `arkade-os-derivatives-contracts-0.2.0-rc.2.tgz` (`8c7c3a3f2592d12ed7606cf36b7dfcf36288398766cf405ec2f05e01ff80a42a`)
-- `arkade-os-derivatives-pricing-0.2.0-rc.2.tgz` (`614547faf5f22a282ec291ca395a234adb98f964c123ae959b6be8514a79c89d`)
-- `arkade-os-derivatives-sdk-0.2.0-rc.2.tgz` (`0ee28dd6352d3791f48c41c3a90cb24a535a31748a971e1a77d893a63811f6a3`)
+- `arkade-os-derivatives-contracts-0.2.0-rc.3.tgz` (`c005f5fe59a44c3face867f8d19ffc072f5a527ed2c23d3b9c9737835cdc675c`)
+- `arkade-os-derivatives-pricing-0.2.0-rc.3.tgz` (`ed8fa94f5c62767315c4d96a3591b6951be04f97798a02393662c235e1c24913`)
+- `arkade-os-derivatives-sdk-0.2.0-rc.3.tgz` (`53384d2bee132d40330b6d543f39714b136d297bfe3232ce8329e29e249d73fb`)
 
 The desk preserves its own commercial spreads, truncates `ncl_v1` repayment and cap amounts to whole cents (pinned by [protocol/ncl-compat.test.ts](protocol/ncl-compat.test.ts)), and uses canonical half-up rounding on `series_native_v1` matching [protocol/ncl-native-verify.ts](protocol/ncl-native-verify.ts).
 

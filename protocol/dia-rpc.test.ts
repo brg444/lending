@@ -6,9 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { bytesToHex } from "@arkade-os/derivatives-sdk";
 import {
-  abiWord, bytesToHex, decodeIntent, ethAddressOf, intentSigned, localDiaFeed, type DiaIntent,
-} from "@arkade-os/derivatives-sdk";
+  abiWord, decodeIntent, ethAddressOf, intentSigned, localDiaFeed, type DiaIntent,
+} from "@arkade-os/derivatives-sdk/dia";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 
 import { createOracle } from "../oracle/service.ts";

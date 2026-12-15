@@ -2,13 +2,12 @@ import { PRICE_MAX } from "@arkade-os/derivatives-pricing";
 import {
   bytesToHex,
   centsOf,
-  DIA_PUBKEYS,
-  diaKeyIndex,
   FIX_EXPIRY_LAG,
   FIX_GRID_S,
   hexToBytes,
   verifyOracleFixingSig,
 } from "@arkade-os/derivatives-sdk";
+import { DIA_PUBKEYS, diaKeyIndex } from "@arkade-os/derivatives-sdk/dia";
 
 export type OracleFixing = {
   expiry: number;

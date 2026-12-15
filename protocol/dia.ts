@@ -15,7 +15,7 @@ import {
   latestIntentCall,
   resolveDiaKey as sdkResolveDiaKey,
   type DiaIntent,
-} from "@arkade-os/derivatives-sdk";
+} from "@arkade-os/derivatives-sdk/dia";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { concatBytes } from "@noble/hashes/utils.js";
 

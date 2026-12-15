@@ -4,8 +4,9 @@ import { asset, CSVMultisigTapscript, Extension, SingleKey, Transaction } from "
 import { schnorr } from "@noble/curves/secp256k1.js";
 import {
   bindOrderIntent, bindSeries, bindSeriesExitIntent, bindSeriesOpenIntent,
-  btcUsdFixDigest, bytesToHex, CARRIER_SATS, DIA_PUBKEYS, localDiaFeed, payoutVtxo,
+  btcUsdFixDigest, bytesToHex, CARRIER_SATS, payoutVtxo,
 } from "@arkade-os/derivatives-sdk";
+import { DIA_PUBKEYS, localDiaFeed } from "@arkade-os/derivatives-sdk/dia";
 import {
   inspectReceipt, parseArgs, recoverBurn, recoverCancel, recoverRedeem,
 } from "./recover.mjs";
